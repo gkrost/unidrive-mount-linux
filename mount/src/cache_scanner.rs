@@ -73,12 +73,46 @@ pub async fn scan_and_replay(
             Ok(_) => {
                 replayed += 1;
             }
+            // gkrost/unidrive-cli#1165: `read_only` is permanent (a path under the provider's trash, a read-only
+            // namespace): the replay can never succeed, so retrying it on every start only repeats the warning. The
+            // bytes are not deleted: they move to a folder next to the cache root that no scan or eviction visits.
+            Err(IpcError::ServerError(ref m)) if m == "read_only" => {
+                match quarantine_refused(&canon_root, &cache_path, &remote_path) {
+                    Ok(dest) => tracing::warn!(
+                        remote_path=%remote_path,
+                        moved_to=%dest.display(),
+                        "cache_scanner: open_write refused as read_only; the cached copy is set aside and not replayed again"
+                    ),
+                    Err(e) => tracing::warn!(?e, remote_path=%remote_path, "cache_scanner: open_write refused as read_only; setting the cached copy aside failed"),
+                }
+            }
             Err(e) => {
                 tracing::warn!(?e, remote_path=%remote_path, "cache_scanner: open_write replay failed");
             }
         }
     }
     Ok(replayed)
+}
+
+/// Moves `cache_path` to `<cache root>.refused/<remote path>`, a sibling of the root so the next scan, the eviction
+/// and the daemon's own cache walk never see it. Returns where it went.
+fn quarantine_refused(
+    canon_root: &Path,
+    cache_path: &Path,
+    remote_path: &str,
+) -> Result<PathBuf, std::io::Error> {
+    let name = canon_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cache".to_string());
+    let dest = canon_root
+        .with_file_name(format!("{name}.refused"))
+        .join(remote_path.trim_start_matches('/'));
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(cache_path, &dest)?;
+    Ok(dest)
 }
 
 fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String)>, std::io::Error> {

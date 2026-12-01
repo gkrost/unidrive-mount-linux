@@ -162,3 +162,59 @@ async fn multiple_files_count_and_replay() {
     assert_eq!(ow_count, 3, "expected 3 open_write calls: {recorded:?}");
     jvm.shutdown().await;
 }
+
+/// gkrost/unidrive-cli#1165, invariant 1: a replay the daemon refuses as `read_only` is never offered again.
+/// If this test is removed or loosened, every start replays the same refused file for ever.
+#[tokio::test]
+async fn read_only_refusal_sets_the_file_aside_so_the_next_scan_skips_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_root = tmp.path().join("profile");
+    let trashed = cache_root.join("Papierkorb").join("dir");
+    fs::create_dir_all(&trashed).unwrap();
+    let cache_file = trashed.join(".directory");
+    fs::write(&cache_file, b"[Dolphin]").unwrap();
+    let jvm = FakeJvm::spawn(replies(&[
+        ("hydration.last_synced", r#"{"ok":true,"mtime_ms":1}"#),
+        ("hydration.open_write", r#"{"ok":false,"error":"read_only"}"#),
+    ]))
+    .await;
+    let mut c = client(&jvm).await;
+    let n = scan_and_replay(&mut c, &cache_root).await.unwrap();
+    assert_eq!(n, 0, "a refused replay is not a replay");
+    assert!(!cache_file.exists(), "the refused file leaves the cache root");
+    let kept = tmp.path().join("profile.refused/Papierkorb/dir/.directory");
+    assert_eq!(fs::read(&kept).unwrap(), b"[Dolphin]", "the bytes are kept, not deleted");
+
+    let n = scan_and_replay(&mut c, &cache_root).await.unwrap();
+    assert_eq!(n, 0);
+    let opens = jvm
+        .recorded_requests()
+        .await
+        .iter()
+        .filter(|r| r.contains(r#""verb":"hydration.open_write""#))
+        .count();
+    assert_eq!(opens, 1, "the second scan must not ask again");
+    jvm.shutdown().await;
+}
+
+/// gkrost/unidrive-cli#1165, invariant 2: only the permanent refusal sets a file aside. A transient failure keeps
+/// it in place so the next start retries it (data not yet on the cloud must not be orphaned).
+#[tokio::test]
+async fn other_replay_failures_keep_the_file_for_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_root = tmp.path().join("profile");
+    fs::create_dir_all(&cache_root).unwrap();
+    let cache_file = cache_root.join("pending.txt");
+    fs::write(&cache_file, b"data").unwrap();
+    let jvm = FakeJvm::spawn(replies(&[
+        ("hydration.last_synced", r#"{"ok":true,"mtime_ms":1}"#),
+        ("hydration.open_write", r#"{"ok":false,"error":"io_error"}"#),
+    ]))
+    .await;
+    let mut c = client(&jvm).await;
+    let n = scan_and_replay(&mut c, &cache_root).await.unwrap();
+    assert_eq!(n, 0);
+    assert!(cache_file.exists(), "a non-permanent failure leaves the file where it is");
+    assert!(!tmp.path().join("profile.refused").exists());
+    jvm.shutdown().await;
+}
