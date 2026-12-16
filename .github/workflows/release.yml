@@ -40,7 +40,7 @@ jobs:
       - name: Install Rust toolchain
         # edition = "2024" in Cargo.toml requires Rust >= 1.85. The action takes
         # the toolchain from `toolchain:` (its own ref is only a commit to pin).
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.0
 
@@ -90,7 +90,7 @@ jobs:
       - name: Install Rust toolchain
         # edition = "2024" in Cargo.toml requires Rust >= 1.85. Same version as
         # the verify job, so what was tested is what is built.
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.0
           targets: ${{ matrix.target }}
