@@ -1558,11 +1558,11 @@ impl Filesystem for UnidriveFs {
             }
         }
         // The streamed open leaves the registry with its handle: its story is
-        // over for this mount. A download that still runs for it stops when the
-        // last reader of the path goes away — `hydration.cancel` with the
-        // handle id ends this handle's read and no upload; another streamed
-        // handle of the same path keeps the download, it still waits for the
-        // same bytes.
+        // over for this mount. A read still in flight is cancelled by its own
+        // handle id — the engine completes only that waiter and the shared
+        // download runs on while another reader of the path still waits for it
+        // (`SharedDownloads::cancel`); the download stops when the last waiter
+        // goes away the same way.
         if h.stream.is_some() {
             let in_flight = matches!(
                 self.stream_reads.phase(&h.handle_id).await,
@@ -1570,29 +1570,9 @@ impl Filesystem for UnidriveFs {
             );
             self.stream_reads.remove(&h.handle_id).await;
             if in_flight {
-                let other_readers: Vec<String> = self
-                    .open_handles
-                    .lock()
-                    .await
-                    .values()
-                    .filter(|o| o.stream.is_some() && o.handle_id != h.handle_id && o.remote_path == h.remote_path)
-                    .map(|o| o.handle_id.clone())
-                    .collect();
-                let mut other_waits = false;
-                for id in other_readers {
-                    if matches!(
-                        self.stream_reads.phase(&id).await,
-                        Some(Phase::Awaiting) | Some(Phase::Ready { .. })
-                    ) {
-                        other_waits = true;
-                        break;
-                    }
-                }
-                if !other_waits {
-                    let mut ipc = self.ipc.lock().await;
-                    if let Err(e) = ipc.cancel_read(&h.remote_path, &h.handle_id).await {
-                        tracing::warn!(?e, handle_id=%h.handle_id, path=%h.remote_path, "hydration.cancel failed on release");
-                    }
+                let mut ipc = self.ipc.lock().await;
+                if let Err(e) = ipc.cancel_read(&h.remote_path, &h.handle_id).await {
+                    tracing::warn!(?e, handle_id=%h.handle_id, path=%h.remote_path, "hydration.cancel failed on release");
                 }
             }
         }

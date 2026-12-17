@@ -771,38 +771,48 @@ async fn a_released_streamed_handle_keeps_the_download_while_another_reader_wait
         })
         .await;
 
-    // The first reader goes away; the second still waits for the download.
+    // The first reader goes away: its own wait is cancelled, the download runs
+    // on for the second.
     drop(a);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let cancels_after_first = rig
-        .daemon
-        .recorded_requests()
-        .await
-        .iter()
-        .filter(|r| r.contains(r#""verb":"hydration.cancel""#))
-        .count();
-
-    // The last reader goes away: now the download is cancelled.
-    drop(b);
-    rig.wait_for("the last release cancels the download", || async {
+    rig.wait_for("the first release cancels its read", || async {
         rig.daemon
             .recorded_requests()
             .await
             .iter()
-            .any(|r| r.contains(r#""verb":"hydration.cancel""#))
+            .any(|r| r.contains(r#""verb":"hydration.cancel""#) && r.contains(r#""handle_id":"rh-1-1""#))
     })
     .await;
-    let cancel = rig
+    let cancels_after_first: Vec<String> = rig
         .daemon
         .recorded_requests()
         .await
         .into_iter()
-        .find(|r| r.contains(r#""verb":"hydration.cancel""#));
+        .filter(|r| r.contains(r#""verb":"hydration.cancel""#))
+        .collect();
+
+    // The last reader goes away: its cancel ends the download's last waiter.
+    drop(b);
+    rig.wait_for("the last release cancels its read", || async {
+        rig.daemon
+            .recorded_requests()
+            .await
+            .iter()
+            .any(|r| r.contains(r#""verb":"hydration.cancel""#) && r.contains(r#""handle_id":"rh-2-1""#))
+    })
+    .await;
+    let cancels: Vec<String> = rig
+        .daemon
+        .recorded_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains(r#""verb":"hydration.cancel""#))
+        .collect();
     rig.finish().await;
 
-    assert_eq!(cancels_after_first, 0, "the download runs on for the second reader");
-    let cancel = cancel.expect("cancel recorded");
-    assert!(cancel.contains(r#""handle_id":"rh-2-1""#), "the cancel names the last reader's handle: {cancel}");
+    assert_eq!(cancels_after_first.len(), 1, "the released handle's cancel is recorded, and no other: {cancels_after_first:?}");
+    assert!(cancels_after_first[0].contains(r#""handle_id":"rh-1-1""#), "the cancel names the released reader: {}", cancels_after_first[0]);
+    assert_eq!(cancels.len(), 2, "the last reader's release cancels its own read: {cancels:?}");
+    assert!(cancels.iter().any(|c| c.contains(r#""handle_id":"rh-2-1""#)), "the cancel names the last reader: {cancels:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
