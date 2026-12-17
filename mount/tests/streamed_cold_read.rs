@@ -26,6 +26,13 @@
 //! - `a_warm_file_completes_the_streamed_open_from_cache_path_without_stream_ready`:
 //!   a cache-served read sends no `stream_ready`; the `completed` alone ends
 //!   the open, from `cache_path`.
+//!
+//! Every wait a test issues on its own mount runs under a bound
+//! ([`Rig::drive`], the bounded unmount): the serving side of a FUSE request
+//! lives in this same process, so an unanswered request would otherwise park a
+//! thread in the kernel's `request_wait_answer` for ever and the test binary
+//! with it. On expiry the session is torn down — which aborts the pending
+//! request and unwinds the stuck thread — and the test fails.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -42,6 +49,13 @@ use unidrive_mount::reconnect::ReconnectingIpcClient;
 use unidrive_mount::view_refresh::keep_view_fresh;
 mod support;
 
+/// How long a single wait on the mount may take before the test fails instead
+/// of parking on it.
+const MOUNT_WAIT: Duration = Duration::from_secs(15);
+
+/// How long the final (and the emergency) unmount may take.
+const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
+
 /// One scripted event push: when a request with `trigger_verb` arrives, the
 /// lines go (after `delay_ms`) to every connection that has issued
 /// `hydration.subscribe`. `{{handle_id}}` in a line is replaced with the
@@ -56,9 +70,16 @@ fn no_canned_reply() -> String {
     r#"{"ok":false,"error":"no_canned_reply"}"#.to_string()
 }
 
+/// A subscribed connection: its event line feed, and the writer task that owns
+/// the socket's write half. Aborting the writer is what closes the socket.
+struct Subscriber {
+    out: mpsc::UnboundedSender<String>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
 fn fire_scripts(
     scripts: &[EventScript],
-    subscribers: &Arc<StdMutex<Vec<mpsc::UnboundedSender<String>>>>,
+    subscribers: &Arc<StdMutex<Vec<Subscriber>>>,
     req: &serde_json::Value,
     verb: &str,
 ) {
@@ -71,7 +92,8 @@ fn fire_scripts(
             if delay > Duration::ZERO {
                 tokio::time::sleep(delay).await;
             }
-            let subs = subs.lock().unwrap().clone();
+            let subs: Vec<mpsc::UnboundedSender<String>> =
+                subs.lock().unwrap().iter().map(|s| s.out.clone()).collect();
             for sub in subs {
                 for line in &lines {
                     let _ = sub.send(line.replace("{{handle_id}}", &handle_id));
@@ -89,7 +111,7 @@ struct StreamDaemon {
     socket: PathBuf,
     token: PathBuf,
     recorded: Arc<Mutex<Vec<String>>>,
-    subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<String>>>>,
+    subscribers: Arc<StdMutex<Vec<Subscriber>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -103,7 +125,7 @@ impl StreamDaemon {
         let replies = Arc::new(replies);
         let scripts = Arc::new(scripts);
         let recorded: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<String>>>> = Arc::default();
+        let subscribers: Arc<StdMutex<Vec<Subscriber>>> = Arc::default();
         let (recorded_t, subscribers_t) = (Arc::clone(&recorded), Arc::clone(&subscribers));
         tokio::spawn(async move {
             let mut conn_no = 0usize;
@@ -115,23 +137,16 @@ impl StreamDaemon {
                 tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
                     let (out, mut lines) = mpsc::unbounded_channel::<String>();
-                    tokio::spawn(async move {
+                    let mut writer = Some(tokio::spawn(async move {
                         while let Some(line) = lines.recv().await {
                             if w.write_all(format!("{line}\n").as_bytes()).await.is_err() {
                                 return;
                             }
                         }
-                    });
+                    }));
                     let mut reader = BufReader::new(r);
                     let mut st = ConnAuth::default();
-                    // The reply channel is handed to the subscriber registry on
-                    // `hydration.subscribe`: such a connection never sends a
-                    // request again, and only when the last sender drops (the
-                    // test's `drop_subscribers`) does the channel — and so the
-                    // socket — close.
-                    let mut out = Some(out);
                     loop {
-                        let Some(sender) = out.as_ref() else { return };
                         let mut request = String::new();
                         if reader.read_line(&mut request).await.unwrap_or(0) == 0 {
                             return;
@@ -141,23 +156,22 @@ impl StreamDaemon {
                         let req: serde_json::Value = serde_json::from_str(&trimmed).unwrap_or_default();
                         let verb = req["verb"].as_str().unwrap_or("").to_string();
                         let gated = auth_step(&auth, &mut st, &req, Some(&verb), conn_no);
-                        if let Some(r) = gated {
-                            let _ = sender.send(r);
-                            continue;
-                        }
-                        if verb == "hydration.subscribe" {
-                            subscribers.lock().unwrap().push(sender.clone());
-                            fire_scripts(&scripts, &subscribers, &req, &verb);
-                            let _ = sender.send(replies.get(&verb).cloned().unwrap_or_else(|| no_canned_reply()));
-                            let mut subs = subscribers.lock().unwrap();
-                            subs.pop();
-                            drop(subs);
-                            subscribers.lock().unwrap().push(out.take().expect("reply channel still owned"));
-                            return;
-                        }
-                        fire_scripts(&scripts, &subscribers, &req, &verb);
-                        let reply = replies.get(&verb).cloned().unwrap_or_else(|| no_canned_reply());
-                        let _ = sender.send(reply);
+                        let reply = match gated {
+                            Some(r) => r,
+                            None => {
+                                if verb == "hydration.subscribe" {
+                                    // Registered before the reply, so no scripted push
+                                    // can land in between.
+                                    subscribers.lock().unwrap().push(Subscriber {
+                                        out: out.clone(),
+                                        writer: writer.take().expect("writer handle still owned"),
+                                    });
+                                }
+                                fire_scripts(&scripts, &subscribers, &req, &verb);
+                                replies.get(&verb).cloned().unwrap_or_else(|| no_canned_reply())
+                            }
+                        };
+                        let _ = out.send(reply);
                     }
                 });
             }
@@ -169,16 +183,28 @@ impl StreamDaemon {
         self.recorded.lock().await.clone()
     }
 
-    /// Dropping the senders closes each subscriber connection: the mount's
-    /// event stream ends, as when the daemon drops a stalled subscriber.
+    /// Abort each subscriber's writer: the socket's write half drops and the
+    /// mount's event stream ends, as when the daemon drops a stalled
+    /// subscriber.
     fn drop_subscribers(&self) {
-        self.subscribers.lock().unwrap().clear();
+        for sub in self.subscribers.lock().unwrap().drain(..) {
+            sub.writer.abort();
+        }
+    }
+
+    async fn subscribe_count_of(daemon: &StreamDaemon) -> usize {
+        daemon
+            .recorded_requests()
+            .await
+            .iter()
+            .filter(|r| r.contains(r#""verb":"hydration.subscribe""#))
+            .count()
     }
 }
 
 struct Rig {
     daemon: StreamDaemon,
-    mount: fuse3::raw::MountHandle,
+    mount: Mutex<Option<fuse3::raw::MountHandle>>,
     path: PathBuf,
     _mount_dir: tempfile::TempDir,
 }
@@ -201,8 +227,9 @@ async fn rig(list_reply: &str, status_reply: &str, open_read_reply: &str, script
     .await;
 
     let auth = IpcAuth::new(Some(daemon.token.clone()), "p");
-    let ipc = ReconnectingIpcClient::connect_auth_with(&daemon.socket, auth.clone(), Duration::from_millis(250), Duration::from_secs(5))
+    let ipc = tokio::time::timeout(MOUNT_WAIT, ReconnectingIpcClient::connect_auth_with(&daemon.socket, auth.clone(), Duration::from_millis(250), Duration::from_secs(5)))
         .await
+        .expect("the connect never finished")
         .expect("connect to the fake daemon");
     let fs = UnidriveFs::new(Arc::new(Mutex::new(ipc)));
     let view = fs.view_cache();
@@ -213,17 +240,10 @@ async fn rig(list_reply: &str, status_reply: &str, open_read_reply: &str, script
         keep_view_fresh(&socket, &IpcAuth::new(Some(token), "p"), Duration::from_millis(20), view, stream).await;
     });
 
-    let mount_dir = tempfile::tempdir().unwrap();
-    let path = mount_dir.path().to_path_buf();
-    let mut options = fuse3::MountOptions::default();
-    options.fs_name("unidrive-test").nonempty(false);
-    let mount = fuse3::raw::Session::new(options)
-        .mount_with_unprivileged(fs, &path)
-        .await
-        .expect("mount with unprivileged should succeed");
-
-    // The subscription must be live before the first open: its events answer it.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // The subscription must be live before the first open: its events answer
+    // it. Waited for before the mount exists, so a failure here leaves nothing
+    // mounted behind.
+    tokio::time::timeout(MOUNT_WAIT, async {
         while StreamDaemon::subscribe_count_of(&daemon).await == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -232,23 +252,58 @@ async fn rig(list_reply: &str, status_reply: &str, open_read_reply: &str, script
     .expect("the mount never subscribed");
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    Rig { daemon, mount, path, _mount_dir: mount_dir }
-}
+    let mount_dir = tempfile::tempdir().unwrap();
+    let path = mount_dir.path().to_path_buf();
+    let mut options = fuse3::MountOptions::default();
+    options.fs_name("unidrive-test").nonempty(false);
+    let mount = tokio::time::timeout(MOUNT_WAIT, fuse3::raw::Session::new(options).mount_with_unprivileged(fs, &path))
+        .await
+        .expect("the mount never finished")
+        .expect("mount with unprivileged should succeed");
 
-impl StreamDaemon {
-    async fn subscribe_count_of(daemon: &StreamDaemon) -> usize {
-        daemon
-            .recorded_requests()
-            .await
-            .iter()
-            .filter(|r| r.contains(r#""verb":"hydration.subscribe""#))
-            .count()
-    }
+    Rig { daemon, mount: Mutex::new(Some(mount)), path, _mount_dir: mount_dir }
 }
 
 impl Rig {
+    /// Take the session down, bounded; the panic leaves a message, never a
+    /// parked process. A failed unmount (the kernel refuses while requests are
+    /// in flight) is reported: the session's `/dev/fuse` fd drops with the
+    /// handle either way, which aborts the pending requests.
+    async fn take_down(&self) {
+        let Some(mount) = self.mount.lock().await.take() else { return };
+        match tokio::time::timeout(UNMOUNT_WAIT, mount.unmount()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("test teardown: unmount failed: {e}"),
+            Err(_) => panic!("the unmount never finished within {UNMOUNT_WAIT:?}"),
+        }
+    }
+
     async fn finish(self) {
-        let _ = self.mount.unmount().await;
+        self.take_down().await;
+    }
+
+    /// Start a mount-touching operation without waiting for it; wait for it
+    /// with [`Waiter::wait`], which bounds the wait like [`Rig::drive`] does.
+    fn drive_detached<R>(&self, op: impl FnOnce() -> R + Send + 'static) -> Waiter<R>
+    where
+        R: Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(op());
+        });
+        Waiter { rx }
+    }
+
+    /// Run a mount-touching operation under a bound. The operation runs on its
+    /// own detached thread, so even a syscall the kernel never answers cannot
+    /// park the test binary: the bound fails the test, the FUSE session is
+    /// torn down as far as it goes, and the process can still exit.
+    async fn drive<R>(&self, what: &'static str, op: impl FnOnce() -> R + Send + 'static) -> R
+    where
+        R: Send + 'static,
+    {
+        self.drive_detached(op).wait(self, what).await
     }
 
     async fn subscribe_count(&self) -> usize {
@@ -270,6 +325,31 @@ impl Rig {
         })
         .await
         .unwrap_or_else(|_| panic!("never saw: {what}"));
+    }
+}
+
+/// A mount-touching operation that is already running on its own detached
+/// thread.
+struct Waiter<R> {
+    rx: std::sync::mpsc::Receiver<R>,
+}
+
+impl<R: Send + 'static> Waiter<R> {
+    /// Wait for the operation under the same bound as [`Rig::drive`].
+    async fn wait(self, rig: &Rig, what: &'static str) -> R {
+        let rx = self.rx;
+        let joined = tokio::task::spawn_blocking(move || rx.recv_timeout(MOUNT_WAIT));
+        match tokio::time::timeout(MOUNT_WAIT + Duration::from_secs(5), joined).await {
+            Ok(Ok(Ok(v))) => return v,
+            Ok(Ok(Err(_))) => {} // the operation outlived its bound
+            Ok(Err(e)) => {
+                rig.take_down().await;
+                panic!("the reader thread failed during {what}: {e}");
+            }
+            Err(_) => {} // even the waiter exceeded its bound
+        }
+        rig.take_down().await;
+        panic!("the mount did not answer within {MOUNT_WAIT:?}: {what}");
     }
 }
 
@@ -374,31 +454,33 @@ async fn a_cold_read_is_answered_before_the_download_ends() {
     .await;
 
     let p = rig.path.join("foo.txt");
-    let got = tokio::task::spawn_blocking(move || {
-        let mut f = std::fs::File::open(&p).expect("the open answers while the download runs");
-        let mut buf = [0u8; 5];
-        let n = f.read(&mut buf).expect("read the staged prefix");
-        buf[0..n].to_vec()
-    })
-    .await
-    .unwrap();
-    assert_eq!(got, b"hel", "the staged prefix is served while the download still runs");
-
+    let got = rig
+        .drive("open and read the staged prefix", move || {
+            let mut f = std::fs::File::open(&p).expect("the open answers while the download runs");
+            let mut buf = [0u8; 5];
+            let n = f.read(&mut buf).expect("read the staged prefix");
+            buf[0..n].to_vec()
+        })
+        .await;
     let recorded = rig.daemon.recorded_requests().await;
     let open = recorded
         .iter()
         .find(|r| r.contains(r#""verb":"hydration.open_read""#))
-        .expect("open_read recorded");
+        .map(|r| r.clone());
+    rig.finish().await;
+
+    assert_eq!(got, b"hel", "the staged prefix is served while the download still runs");
+    let open = open.expect("open_read recorded");
     assert!(
         open.contains(r#""async":true"#) && open.contains(r#""stream":true"#),
         "the open_read asks for the stream: {open}"
     );
-    rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_past_the_flushed_prefix_waits_for_the_bytes() {
     let story = Story::spawn(b"hel");
+    let staging = story.staging.clone();
     let rig = rig(
         &listing(&[("/foo.txt", 5, false)]),
         &with_stream_capability(),
@@ -408,8 +490,9 @@ async fn a_read_past_the_flushed_prefix_waits_for_the_bytes() {
     .await;
 
     let p = rig.path.join("foo.txt");
-    let staging = story.staging.clone();
-    let reader = tokio::task::spawn_blocking(move || {
+    // The read past the flushed prefix must be in flight while the bytes are
+    // flushed, so the operation starts detached and is awaited afterwards.
+    let waited = rig.drive_detached(move || {
         let mut f = std::fs::File::open(&p).unwrap();
         let mut buf = [0u8; 5];
         let first = f.read(&mut buf).unwrap();
@@ -418,15 +501,16 @@ async fn a_read_past_the_flushed_prefix_waits_for_the_bytes() {
         let rest = f.read(&mut buf[first..]).expect("the read past the prefix comes back");
         (rest, buf[first..first + rest].to_vec(), t0.elapsed())
     });
-    // The read is now waiting for bytes the download has not written yet.
+    // The read is now waiting for bytes the download has not written yet; flush them.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let mut f = std::fs::OpenOptions::new().append(true).open(&staging).unwrap();
     f.write_all(b"lo").unwrap();
     f.flush().unwrap();
-    let (n, bytes, took) = reader.await.unwrap();
+    let (n, bytes, took) = waited.wait(&rig, "read past the flushed prefix").await;
+    rig.finish().await;
+
     assert_eq!((n, bytes.as_slice()), (2, &b"lo"[..]), "the waited-for bytes arrive");
     assert!(took >= Duration::from_millis(200), "the read waited for the bytes, not for nothing: {took:?}");
-    rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -449,25 +533,25 @@ async fn a_streamed_read_that_fails_serves_no_more_bytes_and_logs_why() {
     .await;
 
     let p = rig.path.join("foo.txt");
-    let outcome = tokio::task::spawn_blocking(move || {
-        let mut f = std::fs::File::open(&p).unwrap();
-        let mut buf = [0u8; 5];
-        let first = f.read(&mut buf).unwrap();
-        assert_eq!(&buf[..first], b"hel", "the staged prefix was served before the failure");
-        let second = f.read(&mut buf).expect_err("after completed ok:false the read fails");
-        let third = f.read(&mut buf).expect_err("nothing more is served from the staging file");
-        (second.raw_os_error(), third.raw_os_error())
-    })
-    .await
-    .unwrap();
-    assert_eq!(outcome, (Some(libc::EIO), Some(libc::EIO)), "EIO after the failed download, twice");
+    let outcome = rig
+        .drive("read up to and past the failure", move || {
+            let mut f = std::fs::File::open(&p).unwrap();
+            let mut buf = [0u8; 5];
+            let first = f.read(&mut buf).unwrap();
+            assert_eq!(&buf[..first], b"hel", "the staged prefix was served before the failure");
+            let second = f.read(&mut buf).expect_err("after completed ok:false the read fails");
+            let third = f.read(&mut buf).expect_err("nothing more is served from the staging file");
+            (second.raw_os_error(), third.raw_os_error())
+        })
+        .await;
     rig.finish().await;
+
+    assert_eq!(outcome, (Some(libc::EIO), Some(libc::EIO)), "EIO after the failed download, twice");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_event_stream_ends_the_streamed_opens_and_not_the_mount() {
     let story = Story::spawn(b"hel");
-    let staging = story.staging.clone();
     let rig = rig(
         &listing(&[("/foo.txt", 5, false)]),
         &with_stream_capability(),
@@ -477,49 +561,37 @@ async fn a_lost_event_stream_ends_the_streamed_opens_and_not_the_mount() {
     .await;
 
     let p = rig.path.join("foo.txt");
-    let mut f = tokio::task::spawn_blocking(move || {
-        let mut f = std::fs::File::open(&p).unwrap();
-        let mut buf = [0u8; 5];
-        let first = f.read(&mut buf).unwrap();
-        assert_eq!(&buf[..first], b"hel");
-        f
-    })
-    .await
-    .unwrap();
+    let mut f = rig
+        .drive("open and read the staged prefix", move || {
+            let mut f = std::fs::File::open(&p).unwrap();
+            let mut buf = [0u8; 5];
+            let first = f.read(&mut buf).unwrap();
+            assert_eq!(&buf[..first], b"hel");
+            f
+        })
+        .await;
 
     // The daemon drops the subscriber: the mount's event stream ends and is
     // re-established (a gap) — the streamed open cannot know its outcome any
     // more and must end instead of serving a story nobody can finish.
     rig.daemon.drop_subscribers();
-    rig.wait_for("the subscription re-established", || async { rig.subscribe_count().await > 0 }).await;
+    rig.wait_for("the subscription re-established", || async { rig.subscribe_count().await > 1 }).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let p2 = rig.path.join("foo.txt");
-    let mut reader = tokio::task::spawn_blocking(move || {
-        let mut buf = [0u8; 5];
-        match f.read(&mut buf) {
-            Err(e) => (e.raw_os_error(), 0usize),
-            Ok(n) => (None, n),
-        }
-    });
-    let outcome = match tokio::time::timeout(Duration::from_secs(10), &mut reader).await {
-        Ok(v) => v.unwrap(),
-        Err(_) => {
-            // Nothing ended the read; flush the missing bytes so it returns and
-            // the test can fail instead of hanging on it.
-            let mut f = std::fs::OpenOptions::new().append(true).open(&staging).unwrap();
-            let _ = f.write_all(b"lo");
-            let _ = f.flush();
-            reader.await.unwrap()
-        }
-    };
-    let alive = tokio::task::spawn_blocking(move || std::fs::metadata(&p2).map(|m| m.len()))
+    let verdict = rig
+        .drive("read after the lost stream", move || {
+            let mut buf = [0u8; 5];
+            f.read(&mut buf).map_err(|e| e.raw_os_error().unwrap_or(0))
+        })
+        .await;
+    let alive = rig.drive("metadata of the listed file", move || std::fs::metadata(&p2).map(|m| m.len()))
         .await
-        .unwrap()
-        .expect("the mount still answers");
+        .ok();
     rig.finish().await;
-    assert_eq!(outcome.0, Some(libc::EIO), "the lost stream ends the streamed open");
-    assert_eq!(alive, 5, "the mount lives on");
+
+    assert_eq!(verdict, Err(libc::EIO), "the lost stream ends the streamed open");
+    assert_eq!(alive, Some(5), "the mount lives on");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -534,21 +606,20 @@ async fn without_the_capability_the_mount_keeps_the_whole_file_open_read() {
     .await;
 
     let p = rig.path.join("foo.txt");
-    let body = tokio::task::spawn_blocking(move || std::fs::read(p).expect("the whole-file open_read serves the cache file"))
-        .await
-        .unwrap();
-    assert_eq!(body, b"hello");
-
+    let body = rig.drive("read the whole file", move || std::fs::read(p)).await.ok();
     let recorded = rig.daemon.recorded_requests().await;
     let open = recorded
         .iter()
         .find(|r| r.contains(r#""verb":"hydration.open_read""#))
-        .expect("open_read recorded");
+        .map(|r| r.clone());
+    rig.finish().await;
+
+    assert_eq!(body.as_deref(), Some(&b"hello"[..]), "the whole-file open_read serves the cache file");
+    let open = open.expect("open_read recorded");
     assert!(
         !open.contains(r#""async""#) && !open.contains(r#""stream""#),
         "no stream flags without the capability: {open}"
     );
-    rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -563,16 +634,14 @@ async fn a_released_streamed_handle_cancels_its_download_when_nobody_else_waits(
     .await;
 
     let p = rig.path.join("foo.txt");
-    tokio::task::spawn_blocking(move || {
+    rig.drive("open and read the staged prefix", move || {
         let mut f = std::fs::File::open(&p).unwrap();
         let mut buf = [0u8; 5];
         let n = f.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"hel");
         // The reader goes away: its release ends the download.
     })
-    .await
-    .unwrap();
-
+    .await;
     rig.wait_for("the release cancels the download", || async {
         rig.daemon
             .recorded_requests()
@@ -581,16 +650,19 @@ async fn a_released_streamed_handle_cancels_its_download_when_nobody_else_waits(
             .any(|r| r.contains(r#""verb":"hydration.cancel""#))
     })
     .await;
-    let recorded = rig.daemon.recorded_requests().await;
-    let cancel = recorded
-        .iter()
-        .find(|r| r.contains(r#""verb":"hydration.cancel""#))
-        .expect("cancel recorded");
+    let cancel = rig
+        .daemon
+        .recorded_requests()
+        .await
+        .into_iter()
+        .find(|r| r.contains(r#""verb":"hydration.cancel""#));
+    rig.finish().await;
+
+    let cancel = cancel.expect("cancel recorded");
     assert!(
         cancel.contains(r#""path":"/foo.txt""#) && cancel.contains(r#""handle_id":"rh-1""#),
         "the cancel names the path and the handle: {cancel}"
     );
-    rig.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -605,32 +677,31 @@ async fn a_released_streamed_handle_keeps_the_download_while_another_reader_wait
     .await;
 
     let p = rig.path.join("foo.txt");
-    let (a, b) = tokio::task::spawn_blocking(move || {
-        let read_prefix = |f: &mut std::fs::File| {
-            let mut buf = [0u8; 5];
-            let n = f.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"hel");
-        };
-        let mut a = std::fs::File::open(&p).unwrap();
-        read_prefix(&mut a);
-        let mut b = std::fs::File::open(&p).unwrap();
-        read_prefix(&mut b);
-        (a, b)
-    })
-    .await
-    .unwrap();
+    let (a, b) = rig
+        .drive("open the file twice and read the prefix", move || {
+            let read_prefix = |f: &mut std::fs::File| {
+                let mut buf = [0u8; 5];
+                let n = f.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"hel");
+            };
+            let mut a = std::fs::File::open(&p).unwrap();
+            read_prefix(&mut a);
+            let mut b = std::fs::File::open(&p).unwrap();
+            read_prefix(&mut b);
+            (a, b)
+        })
+        .await;
 
     // The first reader goes away; the second still waits for the download.
     drop(a);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let cancels = rig
+    let cancels_after_first = rig
         .daemon
         .recorded_requests()
         .await
         .iter()
         .filter(|r| r.contains(r#""verb":"hydration.cancel""#))
         .count();
-    assert_eq!(cancels, 0, "the download runs on for the second reader");
 
     // The last reader goes away: now the download is cancelled.
     drop(b);
@@ -642,13 +713,17 @@ async fn a_released_streamed_handle_keeps_the_download_while_another_reader_wait
             .any(|r| r.contains(r#""verb":"hydration.cancel""#))
     })
     .await;
-    let recorded = rig.daemon.recorded_requests().await;
-    let cancel = recorded
-        .iter()
-        .find(|r| r.contains(r#""verb":"hydration.cancel""#))
-        .expect("cancel recorded");
-    assert!(cancel.contains(r#""handle_id":"rh-2""#), "the cancel names the last reader's handle: {cancel}");
+    let cancel = rig
+        .daemon
+        .recorded_requests()
+        .await
+        .into_iter()
+        .find(|r| r.contains(r#""verb":"hydration.cancel""#));
     rig.finish().await;
+
+    assert_eq!(cancels_after_first, 0, "the download runs on for the second reader");
+    let cancel = cancel.expect("cancel recorded");
+    assert!(cancel.contains(r#""handle_id":"rh-2""#), "the cancel names the last reader's handle: {cancel}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -667,11 +742,8 @@ async fn a_warm_file_completes_the_streamed_open_from_cache_path_without_stream_
     .await;
 
     let p = rig.path.join("foo.txt");
-    let body = tokio::task::spawn_blocking(move || {
-        std::fs::read(p).expect("the completed answers a cache-served read without a stream_ready")
-    })
-    .await
-    .unwrap();
-    assert_eq!(body, b"hello", "the open reads cache_path");
+    let body = rig.drive("read the warm file", move || std::fs::read(p)).await.ok();
     rig.finish().await;
+
+    assert_eq!(body.as_deref(), Some(&b"hello"[..]), "the completed answers a cache-served read without a stream_ready");
 }
