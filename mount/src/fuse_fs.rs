@@ -231,6 +231,10 @@ impl UnidriveFs {
     /// `open_read`.
     const STREAM_CAPABILITY: &str = "hydration.open_read_stream";
 
+    /// Attempts a streamed open makes when its request connection drops before
+    /// the queued reply came; each attempt carries its own handle id.
+    const STREAM_OPEN_ATTEMPTS: usize = 3;
+
     /// Whether the daemon offers the streamed cold read. Asked once on the main
     /// connection and cached; a status that cannot be read is not cached — the
     /// next open asks again — and this open keeps the whole-file `open_read`.
@@ -486,33 +490,53 @@ impl UnidriveFs {
     /// map while it waits, so other opens, reads and releases run on; the wait
     /// ends the same way the read of the handle later ends (see
     /// `read_streamed`), through the registry or the handle's `completed`.
+    ///
+    /// Each attempt sends its own handle id (`<handle_id>-<n>`): the engine
+    /// correlates the events by it, and when the request connection drops it
+    /// ends that attempt's read with `completed ok:false cancelled` under the
+    /// id of the dropped attempt (`AsyncOpenReads::connectionClosed`) — a
+    /// retried attempt with a fresh id cannot inherit that ending, and the
+    /// engine's own copy of the dropped attempt is gone with its connection.
+    /// The handle keeps the id of the attempt that answered: `close_handle` and
+    /// `hydration.cancel` must name it.
     async fn open_stream(&self, inode: u64, handle_id: String, path: String) -> Result<ReplyOpen> {
-        self.stream_reads.register(&handle_id).await;
-        let queued = if self.read_lanes.is_empty() {
-            self.ipc.lock().await.open_read_stream(&handle_id, &path).await
-        } else {
-            self.read_lanes.open_read_stream(&handle_id, &path).await
+        let mut attempt = 0;
+        let attempt_id = loop {
+            attempt += 1;
+            let attempt_id = format!("{handle_id}-{attempt}");
+            self.stream_reads.register(&attempt_id).await;
+            let queued = if self.read_lanes.is_empty() {
+                self.ipc.lock().await.open_read_stream(&attempt_id, &path).await
+            } else {
+                self.read_lanes.open_read_stream(&attempt_id, &path).await
+            };
+            match queued {
+                Ok(()) => break attempt_id,
+                Err(e) => {
+                    self.stream_reads.remove(&attempt_id).await;
+                    tracing::warn!(error=%e, path=%path, handle_id=%attempt_id, "streamed open_read failed");
+                    let retry = matches!(e, IpcError::Io(_) | IpcError::Timeout(_)) && attempt < Self::STREAM_OPEN_ATTEMPTS;
+                    if !retry {
+                        return Err(ipc_error_to_errno(e));
+                    }
+                }
+            }
         };
-        if let Err(e) = queued {
-            self.stream_reads.remove(&handle_id).await;
-            tracing::warn!(error=%e, path=%path, handle_id=%handle_id, "streamed open_read failed");
-            return Err(ipc_error_to_errno(e));
-        }
         loop {
-            match self.stream_reads.phase(&handle_id).await {
+            match self.stream_reads.phase(&attempt_id).await {
                 Some(Phase::Awaiting) => tokio::time::sleep(STREAM_POLL).await,
                 Some(Phase::Ready { staging_path }) => {
-                    return self.open_staged(inode, handle_id, path, staging_path).await
+                    return self.open_staged(inode, attempt_id, path, staging_path).await
                 }
                 // A read the cache serves: no `stream_ready` ever comes, the
                 // outcome names the file.
                 Some(Phase::Done { cache_path }) => {
-                    self.stream_reads.remove(&handle_id).await;
-                    return self.open_completed_cache(inode, handle_id, path, cache_path).await;
+                    self.stream_reads.remove(&attempt_id).await;
+                    return self.open_completed_cache(inode, attempt_id, path, cache_path).await;
                 }
                 Some(Phase::Failed(token)) => {
-                    self.stream_reads.remove(&handle_id).await;
-                    tracing::warn!(path=%path, handle_id=%handle_id, error=%token, "streamed open_read failed");
+                    self.stream_reads.remove(&attempt_id).await;
+                    tracing::warn!(path=%path, handle_id=%attempt_id, error=%token, "streamed open_read failed");
                     return Err(ipc_error_to_errno(IpcError::ServerError(token)));
                 }
                 None => return Err(Errno::from(libc::EIO)),

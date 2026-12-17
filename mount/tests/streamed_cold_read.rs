@@ -59,11 +59,13 @@ const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
 /// One scripted event push: when a request with `trigger_verb` arrives, the
 /// lines go (after `delay_ms`) to every connection that has issued
 /// `hydration.subscribe`. `{{handle_id}}` in a line is replaced with the
-/// triggering request's handle id.
+/// triggering request's handle id. `from_request` (1-based, per verb) lets a
+/// script fire only from the n-th request of its verb on.
 struct EventScript {
     trigger_verb: &'static str,
     delay_ms: u64,
     lines: Vec<String>,
+    from_request: usize,
 }
 
 fn no_canned_reply() -> String {
@@ -80,10 +82,12 @@ struct Subscriber {
 fn fire_scripts(
     scripts: &[EventScript],
     subscribers: &Arc<StdMutex<Vec<Subscriber>>>,
+    triggers: &Arc<StdMutex<HashMap<String, usize>>>,
     req: &serde_json::Value,
     verb: &str,
 ) {
-    for script in scripts.iter().filter(|s| s.trigger_verb == verb) {
+    let ordinal = *triggers.lock().unwrap().get(verb).unwrap_or(&0);
+    for script in scripts.iter().filter(|s| s.trigger_verb == verb && s.from_request <= ordinal) {
         let lines = script.lines.clone();
         let delay = Duration::from_millis(script.delay_ms);
         let subs = Arc::clone(subscribers);
@@ -112,27 +116,63 @@ struct StreamDaemon {
     token: PathBuf,
     recorded: Arc<Mutex<Vec<String>>>,
     subscribers: Arc<StdMutex<Vec<Subscriber>>>,
+    replies: Arc<StdMutex<HashMap<String, String>>>,
     _dir: tempfile::TempDir,
 }
 
 impl StreamDaemon {
     async fn spawn(replies: HashMap<String, String>, scripts: Vec<EventScript>) -> Self {
+        Self::spawn_inner(replies, scripts, None).await
+    }
+
+    /// Like [`Self::spawn`], but the first `hydration.open_read` is answered by
+    /// pushing `cancelled_line` to the subscribers and the connection then
+    /// closes without a reply — an engine ending a pending read because its
+    /// connection went away. A second open_read is served normally.
+    async fn spawn_poisoned_first_open_read(
+        replies: HashMap<String, String>,
+        scripts: Vec<EventScript>,
+        cancelled_line: String,
+    ) -> Self {
+        Self::spawn_inner(replies, scripts, Some(cancelled_line)).await
+    }
+
+    async fn spawn_inner(
+        replies: HashMap<String, String>,
+        scripts: Vec<EventScript>,
+        poison_first_open_read: Option<String>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         let token = write_token(dir.path());
         let auth = correct_auth(&token, "p");
         let listener = UnixListener::bind(&socket).unwrap();
-        let replies = Arc::new(replies);
+        let replies = Arc::new(StdMutex::new(replies));
         let scripts = Arc::new(scripts);
+        let poison = Arc::new(poison_first_open_read);
+        let triggers: Arc<StdMutex<HashMap<String, usize>>> = Arc::default();
         let recorded: Arc<Mutex<Vec<String>>> = Arc::default();
         let subscribers: Arc<StdMutex<Vec<Subscriber>>> = Arc::default();
-        let (recorded_t, subscribers_t) = (Arc::clone(&recorded), Arc::clone(&subscribers));
+        let (replies_t, scripts_t, poison_t, triggers_t, recorded_t, subscribers_t) = (
+            Arc::clone(&replies),
+            Arc::clone(&scripts),
+            Arc::clone(&poison),
+            Arc::clone(&triggers),
+            Arc::clone(&recorded),
+            Arc::clone(&subscribers),
+        );
         tokio::spawn(async move {
             let mut conn_no = 0usize;
             loop {
                 let Ok((stream, _)) = listener.accept().await else { return };
                 conn_no += 1;
-                let (auth, replies, scripts) = (auth.clone(), Arc::clone(&replies), Arc::clone(&scripts));
+                let (auth, replies, scripts, poison, triggers) = (
+                    auth.clone(),
+                    Arc::clone(&replies_t),
+                    Arc::clone(&scripts_t),
+                    Arc::clone(&poison_t),
+                    Arc::clone(&triggers_t),
+                );
                 let (recorded, subscribers) = (Arc::clone(&recorded_t), Arc::clone(&subscribers_t));
                 tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
@@ -159,6 +199,12 @@ impl StreamDaemon {
                         let reply = match gated {
                             Some(r) => r,
                             None => {
+                                let ordinal = {
+                                    let mut t = triggers.lock().unwrap();
+                                    let n = t.entry(verb.clone()).or_insert(0);
+                                    *n += 1;
+                                    *n
+                                };
                                 if verb == "hydration.subscribe" {
                                     // Registered before the reply, so no scripted push
                                     // can land in between.
@@ -167,8 +213,22 @@ impl StreamDaemon {
                                         writer: writer.take().expect("writer handle still owned"),
                                     });
                                 }
-                                fire_scripts(&scripts, &subscribers, &req, &verb);
-                                replies.get(&verb).cloned().unwrap_or_else(|| no_canned_reply())
+                                if verb == "hydration.open_read" && ordinal == 1 {
+                                    if let Some(line) = poison.as_ref() {
+                                        // The engine ends the read of a connection that
+                                        // went away with `completed cancelled`, then the
+                                        // connection closes with no reply.
+                                        let handle_id = req["handle_id"].as_str().unwrap_or("").to_string();
+                                        let subs: Vec<mpsc::UnboundedSender<String>> =
+                                            subscribers.lock().unwrap().iter().map(|s| s.out.clone()).collect();
+                                        for sub in subs {
+                                            let _ = sub.send(line.replace("{{handle_id}}", &handle_id));
+                                        }
+                                        return;
+                                    }
+                                }
+                                fire_scripts(&scripts, &subscribers, &triggers, &req, &verb);
+                                replies.lock().unwrap().get(&verb).cloned().unwrap_or_else(|| no_canned_reply())
                             }
                         };
                         let _ = out.send(reply);
@@ -176,7 +236,12 @@ impl StreamDaemon {
                 });
             }
         });
-        StreamDaemon { socket, token, recorded, subscribers, _dir: dir }
+        StreamDaemon { socket, token, recorded, subscribers, replies, _dir: dir }
+    }
+
+    /// Replace one canned reply (an engine swapped while the mount runs).
+    fn set_reply(&self, verb: &str, reply: &str) {
+        self.replies.lock().unwrap().insert(verb.to_string(), reply.to_string());
     }
 
     async fn recorded_requests(&self) -> Vec<String> {
@@ -225,7 +290,12 @@ async fn rig(list_reply: &str, status_reply: &str, open_read_reply: &str, script
         scripts,
     )
     .await;
+    mount_over(daemon).await
+}
 
+/// Wire a spawned fake daemon to a mounted filesystem with its event
+/// subscription running.
+async fn mount_over(daemon: StreamDaemon) -> Rig {
     let auth = IpcAuth::new(Some(daemon.token.clone()), "p");
     let ipc = tokio::time::timeout(MOUNT_WAIT, ReconnectingIpcClient::connect_auth_with(&daemon.socket, auth.clone(), Duration::from_millis(250), Duration::from_secs(5)))
         .await
@@ -290,7 +360,7 @@ impl Rig {
     {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(op());
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)));
         });
         Waiter { rx }
     }
@@ -329,9 +399,10 @@ impl Rig {
 }
 
 /// A mount-touching operation that is already running on its own detached
-/// thread.
+/// thread. The thread reports the outcome (a panic included) over the channel,
+/// so the waiter learns of a failure at once instead of at the bound.
 struct Waiter<R> {
-    rx: std::sync::mpsc::Receiver<R>,
+    rx: std::sync::mpsc::Receiver<std::thread::Result<R>>,
 }
 
 impl<R: Send + 'static> Waiter<R> {
@@ -340,7 +411,13 @@ impl<R: Send + 'static> Waiter<R> {
         let rx = self.rx;
         let joined = tokio::task::spawn_blocking(move || rx.recv_timeout(MOUNT_WAIT));
         match tokio::time::timeout(MOUNT_WAIT + Duration::from_secs(5), joined).await {
-            Ok(Ok(Ok(v))) => return v,
+            Ok(Ok(Ok(delivered))) => match delivered {
+                Ok(v) => return v,
+                Err(payload) => {
+                    rig.take_down().await;
+                    std::panic::resume_unwind(payload);
+                }
+            },
             Ok(Ok(Err(_))) => {} // the operation outlived its bound
             Ok(Err(e)) => {
                 rig.take_down().await;
@@ -436,6 +513,7 @@ impl Story {
             trigger_verb: "hydration.open_read",
             delay_ms: 0,
             lines: vec![stream_ready_line(&self.staging, 5)],
+            from_request: 1,
         }]
     }
 }
@@ -523,6 +601,7 @@ async fn a_streamed_read_that_fails_serves_no_more_bytes_and_logs_why() {
         trigger_verb: "hydration.open_read",
         delay_ms: 300,
         lines: vec![failed_line("not_found"), completed_fail_line("not_found")],
+        from_request: 1,
     });
     let rig = rig(
         &listing(&[("/foo.txt", 5, false)]),
@@ -660,7 +739,7 @@ async fn a_released_streamed_handle_cancels_its_download_when_nobody_else_waits(
 
     let cancel = cancel.expect("cancel recorded");
     assert!(
-        cancel.contains(r#""path":"/foo.txt""#) && cancel.contains(r#""handle_id":"rh-1""#),
+        cancel.contains(r#""path":"/foo.txt""#) && cancel.contains(r#""handle_id":"rh-1-1""#),
         "the cancel names the path and the handle: {cancel}"
     );
 }
@@ -723,7 +802,7 @@ async fn a_released_streamed_handle_keeps_the_download_while_another_reader_wait
 
     assert_eq!(cancels_after_first, 0, "the download runs on for the second reader");
     let cancel = cancel.expect("cancel recorded");
-    assert!(cancel.contains(r#""handle_id":"rh-2""#), "the cancel names the last reader's handle: {cancel}");
+    assert!(cancel.contains(r#""handle_id":"rh-2-1""#), "the cancel names the last reader's handle: {cancel}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -737,6 +816,7 @@ async fn a_warm_file_completes_the_streamed_open_from_cache_path_without_stream_
             trigger_verb: "hydration.open_read",
             delay_ms: 0,
             lines: vec![completed_ok_line(&story.cache)],
+            from_request: 1,
         }],
     )
     .await;
@@ -746,4 +826,57 @@ async fn a_warm_file_completes_the_streamed_open_from_cache_path_without_stream_
     rig.finish().await;
 
     assert_eq!(body.as_deref(), Some(&b"hello"[..]), "the completed answers a cache-served read without a stream_ready");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_streamed_open_survives_the_first_attempt_cancelled() {
+    // The request connection drops while the read is pending: the engine ends
+    // that attempt with `completed cancelled` under the same handle id, and a
+    // retry must not inherit that ending — it carries a fresh attempt id, gets
+    // its own `stream_ready`, and the open answers from it.
+    let story = Story::spawn(b"hel");
+    let mut scripts = story.scripts();
+    for script in &mut scripts {
+        script.from_request = 2;
+    }
+    let daemon = StreamDaemon::spawn_poisoned_first_open_read(
+        HashMap::from([
+            ("daemon.status".to_string(), with_stream_capability()),
+            ("hydration.list".to_string(), listing(&[("/foo.txt", 5, false)])),
+            ("hydration.open_read".to_string(), queued_reply()),
+            ("hydration.subscribe".to_string(), r#"{"ok":true}"#.to_string()),
+            ("hydration.close_handle".to_string(), r#"{"ok":true}"#.to_string()),
+            ("hydration.cancel".to_string(), r#"{"ok":true,"cancelled":true}"#.to_string()),
+        ]),
+        scripts,
+        completed_fail_line("cancelled"),
+    )
+    .await;
+    let rig = mount_over(daemon).await;
+
+    let p = rig.path.join("foo.txt");
+    let got = rig
+        .drive("open and read after the retry", move || {
+            let mut f = std::fs::File::open(&p).expect("the retried open answers");
+            let mut buf = [0u8; 5];
+            let n = f.read(&mut buf).expect("read the retried staging file");
+            buf[0..n].to_vec()
+        })
+        .await;
+    let opens: Vec<String> = rig
+        .daemon
+        .recorded_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains(r#""verb":"hydration.open_read""#))
+        .collect();
+    rig.finish().await;
+
+    assert_eq!(got, b"hel", "the retry serves the staged prefix");
+    assert_eq!(opens.len(), 2, "one attempt, one retry: {opens:?}");
+    for open in &opens {
+        assert!(open.contains(r#""async":true"#) && open.contains(r#""stream":true"#), "every attempt streams: {open}");
+    }
+    assert!(opens[0].contains(r#""handle_id":"rh-1-1""#), "the first attempt carries its own id: {}", opens[0]);
+    assert!(opens[1].contains(r#""handle_id":"rh-1-2""#), "the retry carries a fresh id: {}", opens[1]);
 }

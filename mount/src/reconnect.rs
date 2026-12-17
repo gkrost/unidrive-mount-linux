@@ -320,15 +320,18 @@ impl ReconnectingIpcClient {
     }
 
     /// `hydration.open_read` with `"async":true,"stream":true`: the queued reply
-    /// comes at once and the read's story runs as events. A retry on a fresh
-    /// connection is safe: the engine cancels a pending read of a connection
-    /// that closed, so the retry starts the only live copy of this read.
+    /// comes at once and the read's story runs as events. Deliberately NOT
+    /// retried here: the engine ends the read of a connection that went away
+    /// with a `completed ok:false cancelled` under the same handle id, so a
+    /// resend must carry a fresh id (the caller's attempt loop, in
+    /// `UnidriveFs::open_stream`) or its events would be swallowed by the
+    /// previous attempt's ending.
     pub async fn open_read_stream(
         &mut self,
         handle_id: &str,
         path: &str,
     ) -> Result<(), IpcError> {
-        retry_io_loop!(self, open_read_stream(handle_id, path))
+        no_retry_on_io!(self, open_read_stream(handle_id, path))
     }
 
     /// `hydration.cancel` for one read handle, sent at the release of a streamed
