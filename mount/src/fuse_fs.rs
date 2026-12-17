@@ -3,6 +3,7 @@ use crate::reconnect::ReconnectingIpcClient;
 use crate::path_map::{PathMap, ROOT_INODE};
 use crate::read_lanes::ReadLanes;
 use crate::quota::{statfs_blocks, Quota, QuotaCache, BLOCK_SIZE, DEFAULT_REFRESH_INTERVAL};
+use crate::stream_reads::{Phase, StreamReads, STREAM_POLL};
 use crate::subscribe::Invalidation;
 use bytes::Bytes;
 use fuse3::raw::prelude::*;
@@ -80,6 +81,16 @@ struct OpenHandle {
     remote_path: String,
     cache_path: std::path::PathBuf,
     dirty: AtomicBool,
+    /// A streamed cold read in flight: `file` is the staging file of the
+    /// download (see [`StreamState`]). None for every other open.
+    stream: Option<StreamState>,
+}
+
+/// Where the handle's file descriptor comes from while the download runs. The
+/// latest `stream_ready` names the file to read; when it changes, the
+/// descriptor is re-opened there before the next read.
+struct StreamState {
+    staged_from: std::path::PathBuf,
 }
 
 impl OpenHandle {
@@ -182,6 +193,12 @@ pub struct UnidriveFs {
     // created under a decomposed name is visible under its NFC name, which is
     // what the engine stores.
     raw_names: Arc<Mutex<HashMap<String, String>>>,
+    // Streamed cold reads: the registry the `hydration.subscribe` pump feeds
+    // and the read-only opens wait on (see [`StreamReads`]). `stream_cap`
+    // caches whether the daemon offers `hydration.open_read_stream`; None
+    // until the first read-only open asked.
+    stream_reads: Arc<StreamReads>,
+    stream_cap: Mutex<Option<bool>>,
 }
 
 impl UnidriveFs {
@@ -198,6 +215,43 @@ impl UnidriveFs {
             quota: QuotaCache::new(DEFAULT_REFRESH_INTERVAL),
             quarantine_warned: Arc::new(Mutex::new(HashSet::new())),
             raw_names: Arc::new(Mutex::new(HashMap::new())),
+            stream_reads: Arc::new(StreamReads::new()),
+            stream_cap: Mutex::new(None),
+        }
+    }
+
+    /// The registry the `hydration.subscribe` pump feeds with the events of
+    /// streamed cold reads (see [`StreamReads`]); `view_refresh::keep_view_fresh`
+    /// consumes the pump.
+    pub fn stream_reads(&self) -> Arc<StreamReads> {
+        Arc::clone(&self.stream_reads)
+    }
+
+    /// The `daemon.status` capability that offers the streamed form of
+    /// `open_read`.
+    const STREAM_CAPABILITY: &str = "hydration.open_read_stream";
+
+    /// Whether the daemon offers the streamed cold read. Asked once on the main
+    /// connection and cached; a status that cannot be read is not cached — the
+    /// next open asks again — and this open keeps the whole-file `open_read`.
+    async fn stream_offered(&self) -> bool {
+        let mut cached = self.stream_cap.lock().await;
+        if let Some(offered) = *cached {
+            return offered;
+        }
+        let status = { self.ipc.lock().await.daemon_status().await };
+        match status {
+            Ok(status) => {
+                let offered = status["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(Self::STREAM_CAPABILITY)));
+                *cached = Some(offered);
+                offered
+            }
+            Err(e) => {
+                tracing::warn!(error=%e, "daemon.status failed; keeping the whole-file open_read");
+                false
+            }
         }
     }
 
@@ -423,6 +477,273 @@ impl UnidriveFs {
             .cloned()
             .ok_or_else(|| Errno::from(libc::ENOENT))
     }
+
+    /// The streamed cold open of a read-only handle (`open_read` with
+    /// `"async":true,"stream":true`, offered only when `daemon.status` lists
+    /// `hydration.open_read_stream`): the request answers `queued` at once, the
+    /// download runs on the daemon, and a `stream_ready` event names the
+    /// staging file this open is answered from. Nothing here holds the handle
+    /// map while it waits, so other opens, reads and releases run on; the wait
+    /// ends the same way the read of the handle later ends (see
+    /// `read_streamed`), through the registry or the handle's `completed`.
+    async fn open_stream(&self, inode: u64, handle_id: String, path: String) -> Result<ReplyOpen> {
+        self.stream_reads.register(&handle_id).await;
+        let queued = if self.read_lanes.is_empty() {
+            self.ipc.lock().await.open_read_stream(&handle_id, &path).await
+        } else {
+            self.read_lanes.open_read_stream(&handle_id, &path).await
+        };
+        if let Err(e) = queued {
+            self.stream_reads.remove(&handle_id).await;
+            tracing::warn!(error=%e, path=%path, handle_id=%handle_id, "streamed open_read failed");
+            return Err(ipc_error_to_errno(e));
+        }
+        loop {
+            match self.stream_reads.phase(&handle_id).await {
+                Some(Phase::Awaiting) => tokio::time::sleep(STREAM_POLL).await,
+                Some(Phase::Ready { staging_path }) => {
+                    return self.open_staged(inode, handle_id, path, staging_path).await
+                }
+                // A read the cache serves: no `stream_ready` ever comes, the
+                // outcome names the file.
+                Some(Phase::Done { cache_path }) => {
+                    self.stream_reads.remove(&handle_id).await;
+                    return self.open_completed_cache(inode, handle_id, path, cache_path).await;
+                }
+                Some(Phase::Failed(token)) => {
+                    self.stream_reads.remove(&handle_id).await;
+                    tracing::warn!(path=%path, handle_id=%handle_id, error=%token, "streamed open_read failed");
+                    return Err(ipc_error_to_errno(IpcError::ServerError(token)));
+                }
+                None => return Err(Errno::from(libc::EIO)),
+            }
+        }
+    }
+
+    /// The staging file is there: open the handle on it. The engine can replace
+    /// the file between the event and this open (the download started over
+    /// before a byte was readable), so a failed open follows the latest
+    /// `stream_ready`, and a `completed` or failure that arrived meanwhile
+    /// answers from it instead.
+    async fn open_staged(
+        &self,
+        inode: u64,
+        handle_id: String,
+        path: String,
+        staging_path: PathBuf,
+    ) -> Result<ReplyOpen> {
+        let mut staged = staging_path;
+        for _ in 0..8 {
+            match std::fs::File::open(&staged) {
+                Ok(file) => {
+                    let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                    self.open_handles.lock().await.insert(
+                        fh,
+                        OpenHandle {
+                            file,
+                            handle_id,
+                            remote_path: path,
+                            cache_path: staged.clone(),
+                            dirty: AtomicBool::new(false),
+                            stream: Some(StreamState { staged_from: staged }),
+                        },
+                    );
+                    // The cached attr keeps the listed size: the kernel must
+                    // keep asking past the staged prefix — that is what makes a
+                    // read wait for the download instead of stopping at it. The
+                    // copy is not hydrated yet, so the attr is left as listed.
+                    return Ok(ReplyOpen { fh, flags: FOPEN_DIRECT_IO });
+                }
+                Err(e) => {
+                    tracing::debug!(?e, staging_path=%staged.display(), handle_id=%handle_id, "streamed open: staging file unreadable, following the latest event");
+                    match self.stream_reads.phase(&handle_id).await {
+                        Some(Phase::Ready { staging_path }) => staged = staging_path,
+                        Some(Phase::Done { cache_path }) => {
+                            self.stream_reads.remove(&handle_id).await;
+                            return self
+                                .open_completed_cache(inode, handle_id, path, cache_path)
+                                .await;
+                        }
+                        Some(Phase::Failed(token)) => {
+                            self.stream_reads.remove(&handle_id).await;
+                            tracing::warn!(path=%path, handle_id=%handle_id, error=%token, "streamed open_read failed");
+                            return Err(ipc_error_to_errno(IpcError::ServerError(token)));
+                        }
+                        _ => {
+                            self.stream_reads.remove(&handle_id).await;
+                            return Err(Errno::from(libc::EIO));
+                        }
+                    }
+                    tokio::time::sleep(STREAM_POLL).await;
+                }
+            }
+        }
+        tracing::warn!(staging_path=%staged.display(), handle_id=%handle_id, "streamed open: the staging file never opened");
+        self.stream_reads.remove(&handle_id).await;
+        Err(Errno::from(libc::EIO))
+    }
+
+    /// The handle's `completed ok:true` (with or without a staged prefix before
+    /// it): answer the open from `cache_path`, as the whole-file open does.
+    async fn open_completed_cache(
+        &self,
+        inode: u64,
+        handle_id: String,
+        path: String,
+        cache_path: PathBuf,
+    ) -> Result<ReplyOpen> {
+        let file = std::fs::File::open(&cache_path).map_err(|e| {
+            tracing::warn!(?e, cache_path=%cache_path.display(), "open(cache_path) failed");
+            Errno::from(libc::EIO)
+        })?;
+        let mut size_was_stale = false;
+        if let Ok(meta) = file.metadata() {
+            if let Some(a) = self.attrs.lock().await.get_mut(&inode) {
+                size_was_stale = a.size != meta.len();
+                a.size = meta.len();
+                a.is_hydrated = true;
+                a.remote_mtime_ms = None;
+            }
+        }
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        self.open_handles.lock().await.insert(
+            fh,
+            OpenHandle {
+                file,
+                handle_id,
+                remote_path: path,
+                cache_path,
+                dirty: AtomicBool::new(false),
+                stream: None,
+            },
+        );
+        Ok(ReplyOpen { fh, flags: if size_was_stale { FOPEN_DIRECT_IO } else { 0 } })
+    }
+
+    /// Read of a streamed handle (see `open_stream`): serve
+    /// `[offset, offset + size)` from the staging file named by the latest
+    /// `stream_ready`, but only below the file's current length — a read beyond
+    /// it waits while the download writes, so the kernel's read blocks on
+    /// bytes, never on the whole file. A staging file that shrinks below a
+    /// length a read saw ends the handle (`version_changed`). On the
+    /// `completed ok:false` of the download, as on a lost event stream, nothing
+    /// more is served from the staging file: the read fails with EIO. On
+    /// `ok:true` the handle switches to `cache_path` and reads as any other.
+    /// Each step takes the handle lock fresh, so a release that lands while the
+    /// read waits for bytes ends it with EBADF instead of serving a closed
+    /// file.
+    async fn read_streamed(&self, inode: u64, fh: u64, offset: u64, size: u32) -> Result<ReplyData> {
+        enum Step {
+            Data(Vec<u8>),
+            Wait,
+            Fail(String),
+            Switched,
+        }
+        loop {
+            let step = {
+                let mut handles = self.open_handles.lock().await;
+                let Some(h) = handles.get_mut(&fh) else {
+                    return Err(Errno::from(libc::EBADF));
+                };
+                match self.stream_reads.phase(&h.handle_id).await {
+                    Some(Phase::Ready { staging_path }) => {
+                        // A later `stream_ready` names the file to read now; the
+                        // descriptor follows it before the next look.
+                        let mut reopen_failed: Option<String> = None;
+                        if h.stream.as_ref().is_some_and(|s| s.staged_from != staging_path) {
+                            match std::fs::File::open(&staging_path) {
+                                Ok(f) => {
+                                    h.file = f;
+                                    if let Some(s) = h.stream.as_mut() {
+                                        s.staged_from = staging_path;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(?e, staging_path=%staging_path.display(), handle_id=%h.handle_id, "streamed read: the named staging file is unreadable");
+                                    reopen_failed = Some("staging file unreadable".to_string());
+                                }
+                            }
+                        }
+                        if let Some(why) = reopen_failed {
+                            Step::Fail(why)
+                        } else {
+                            let len = match h.file.metadata() {
+                                Ok(meta) => meta.len(),
+                                // The file may sit between two events; a read that
+                                // saw bytes treats the loss as a shrink.
+                                Err(_) => 0,
+                            };
+                            if !self.stream_reads.observe_length(&h.handle_id, len).await {
+                                Step::Fail("version_changed".to_string())
+                            } else if offset >= len {
+                                Step::Wait
+                            } else {
+                                let avail = (len - offset).min(size as u64) as usize;
+                                let mut buf = vec![0u8; avail];
+                                match h.file.read_at(&mut buf, offset) {
+                                    Ok(n) => {
+                                        buf.truncate(n);
+                                        Step::Data(buf)
+                                    }
+                                    Err(_) => Step::Fail("staging read failed".to_string()),
+                                }
+                            }
+                        }
+                    }
+                    Some(Phase::Failed(token)) => {
+                        tracing::warn!(handle_id=%h.handle_id, error=%token, "streamed read: nothing more is served from the staging file");
+                        Step::Fail(token)
+                    }
+                    Some(Phase::Done { cache_path }) => {
+                        match std::fs::File::open(&cache_path) {
+                            Ok(f) => {
+                                h.file = f;
+                                h.cache_path = cache_path;
+                                h.stream = None;
+                                self.stream_reads.remove(&h.handle_id).await;
+                                // The download's checks passed: this copy is the
+                                // file now, and the attrs say so.
+                                if let Ok(meta) = h.file.metadata() {
+                                    if let Some(a) = self.attrs.lock().await.get_mut(&inode) {
+                                        a.size = meta.len();
+                                        a.is_hydrated = true;
+                                        a.remote_mtime_ms = None;
+                                    }
+                                }
+                                Step::Switched
+                            }
+                            Err(e) => {
+                                tracing::warn!(?e, cache_path=%cache_path.display(), handle_id=%h.handle_id, "streamed read: cache_path unreadable after completed");
+                                Step::Fail("cache_path unreadable".to_string())
+                            }
+                        }
+                    }
+                    other => {
+                        tracing::warn!(handle_id=%h.handle_id, ?other, "streamed read: the open has no live story left");
+                        Step::Fail("streamed open is gone".to_string())
+                    }
+                }
+            };
+            match step {
+                Step::Data(buf) => return Ok(ReplyData { data: Bytes::from(buf) }),
+                Step::Wait => tokio::time::sleep(STREAM_POLL).await,
+                Step::Fail(_token) => return Err(Errno::from(libc::EIO)),
+                Step::Switched => {
+                    let handles = self.open_handles.lock().await;
+                    let h = handles.get(&fh).ok_or_else(|| Errno::from(libc::EBADF))?;
+                    let mut buf = vec![0u8; size as usize];
+                    // SAFETY: pread is safe; std::os::unix::fs::FileExt::read_at maps to it.
+                    let n = h
+                        .file
+                        .read_at(&mut buf, offset)
+                        .map_err(|_| Errno::from(libc::EIO))?;
+                    buf.truncate(n);
+                    return Ok(ReplyData { data: Bytes::from(buf) });
+                }
+            }
+        }
+    }
+
 }
 
 fn basename(path: &str) -> String {
@@ -597,6 +918,7 @@ mod tests {
             remote_path: remote.to_string(),
             cache_path: PathBuf::from(cache),
             dirty: AtomicBool::new(false),
+            stream: None,
         }
     }
 
@@ -942,6 +1264,11 @@ impl Filesystem for UnidriveFs {
             self.ipc.lock().await.open_write_begin(&path, Some(&handle_id)).await
                 .map_err(namespace_err_to_errno)?
                 .cache_path
+        } else if !writable && self.stream_offered().await {
+            // The streamed cold read: the request answers `queued` at once, the
+            // download runs on the daemon, and the open is answered from the
+            // staging file a `stream_ready` event names (see `open_stream`).
+            return self.open_stream(inode, handle_id, path).await;
         } else {
             // open_read drives the JVM-side hydrate-on-cache-miss download. A
             // failure here (expired auth, 404, network) returns an IpcError that
@@ -1030,6 +1357,7 @@ impl Filesystem for UnidriveFs {
                 remote_path: path,
                 cache_path,
                 dirty: AtomicBool::new(truncating),
+                stream: None,
             },
         );
         Ok(ReplyOpen { fh, flags: if size_was_stale { FOPEN_DIRECT_IO } else { 0 } })
@@ -1038,23 +1366,28 @@ impl Filesystem for UnidriveFs {
     async fn read(
         &self,
         _req: Request,
-        _inode: u64,
+        inode: u64,
         fh: u64,
         offset: u64,
         size: u32,
     ) -> Result<ReplyData> {
-        let handles = self.open_handles.lock().await;
-        let h = handles.get(&fh).ok_or_else(|| Errno::from(libc::EBADF))?;
-        let mut buf = vec![0u8; size as usize];
-        // SAFETY: pread is safe; std::os::unix::fs::FileExt::read_at maps to it.
-        let n = h
-            .file
-            .read_at(&mut buf, offset)
-            .map_err(|_| Errno::from(libc::EIO))?;
-        buf.truncate(n);
-        Ok(ReplyData {
-            data: Bytes::from(buf),
-        })
+        {
+            let handles = self.open_handles.lock().await;
+            let h = handles.get(&fh).ok_or_else(|| Errno::from(libc::EBADF))?;
+            if h.stream.is_none() {
+                let mut buf = vec![0u8; size as usize];
+                // SAFETY: pread is safe; std::os::unix::fs::FileExt::read_at maps to it.
+                let n = h
+                    .file
+                    .read_at(&mut buf, offset)
+                    .map_err(|_| Errno::from(libc::EIO))?;
+                buf.truncate(n);
+                return Ok(ReplyData {
+                    data: Bytes::from(buf),
+                });
+            }
+        }
+        self.read_streamed(inode, fh, offset, size).await
     }
 
     async fn write(
@@ -1201,6 +1534,11 @@ impl Filesystem for UnidriveFs {
                     "open_write IPC failed on dirty release"
                 );
             }
+        }
+        // The streamed open leaves the registry with its handle: its story is
+        // over for this mount.
+        if h.stream.is_some() {
+            self.stream_reads.remove(&h.handle_id).await;
         }
         // close_handle errors are logged but not surfaced — the user's
         // close(2) has already happened.
@@ -1963,6 +2301,7 @@ impl UnidriveFs {
                 cache_path: reply.cache_path,
                 // dirty=true from creation: see method docstring.
                 dirty: AtomicBool::new(true),
+                stream: None,
             },
         );
         Ok((fh, attr, new_ino))

@@ -45,4 +45,17 @@ impl ReadLanes {
         }
         self.lanes[start % n].lock().await.open_read(handle_id, path).await
     }
+
+    /// The streamed form of [`Self::open_read`]: the reply (`queued`) comes at
+    /// once, so the lane is free again while the download runs.
+    pub async fn open_read_stream(&self, handle_id: &str, path: &str) -> Result<(), IpcError> {
+        let n = self.lanes.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        for i in 0..n {
+            if let Ok(mut lane) = self.lanes[(start + i) % n].try_lock() {
+                return lane.open_read_stream(handle_id, path).await;
+            }
+        }
+        self.lanes[start % n].lock().await.open_read_stream(handle_id, path).await
+    }
 }

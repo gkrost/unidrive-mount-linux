@@ -295,6 +295,46 @@ impl IpcClient {
         Ok(OpenReadReply { cache_path: PathBuf::from(cache) })
     }
 
+    /// `hydration.open_read` with `"async":true,"stream":true` (engines that list
+    /// `hydration.open_read_stream` in `daemon.status`). The reply comes at once
+    /// — `queued` — and the read's story continues as events on the
+    /// `hydration.subscribe` stream (`stream_ready`, then one `completed`),
+    /// which the mount consumes in `stream_reads`. The reply's round trip has
+    /// the usual deadline: nothing transfers over this connection.
+    pub async fn open_read_stream(&mut self, handle_id: &str, path: &str) -> Result<(), IpcError> {
+        let req = serde_json::json!({
+            "verb": "hydration.open_read",
+            "handle_id": handle_id,
+            "path": path,
+            "async": true,
+            "stream": true,
+        });
+        let reply = self.round_trip(&req).await?;
+        if !reply["ok"].as_bool().unwrap_or(false) {
+            return Err(server_error(&reply));
+        }
+        if reply["queued"].as_bool() != Some(true) {
+            return Err(IpcError::Malformed(reply.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `hydration.cancel` for one read handle: ends that open_read's wait (its
+    /// download stops when nobody else waits for the path) and touches no
+    /// upload. Idempotent; `cancelled:false` means nothing was in flight.
+    pub async fn cancel_read(&mut self, path: &str, handle_id: &str) -> Result<(), IpcError> {
+        let req = serde_json::json!({
+            "verb": "hydration.cancel",
+            "path": path,
+            "handle_id": handle_id,
+        });
+        let reply = self.round_trip(&req).await?;
+        if !reply["ok"].as_bool().unwrap_or(false) {
+            return Err(server_error(&reply));
+        }
+        Ok(())
+    }
+
     pub async fn open_write(&mut self, handle_id: &str, path: &str, cache_path: &str) -> Result<OpenWriteReply, IpcError> {
         let req = serde_json::json!({
             "verb": "hydration.open_write",

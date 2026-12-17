@@ -146,10 +146,11 @@ async fn mount(daemon: &Daemon) -> Mounted {
     let ipc = ReconnectingIpcClient::connect(&daemon.socket).await.unwrap();
     let fs = UnidriveFs::new(Arc::new(Mutex::new(ipc)));
     let view = fs.view_cache();
+    let stream = fs.stream_reads();
     let socket = daemon.socket.clone();
     let token = daemon.token.clone();
     tokio::spawn(async move {
-        keep_view_fresh(&socket, &IpcAuth::new(Some(token), "p"), Duration::from_millis(20), view).await;
+        keep_view_fresh(&socket, &IpcAuth::new(Some(token), "p"), Duration::from_millis(20), view, stream).await;
     });
     daemon.wait_subscribed().await;
 

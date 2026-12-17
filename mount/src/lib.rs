@@ -12,6 +12,7 @@ pub mod read_lanes;
 pub mod reconnect;
 pub mod run;
 pub mod subscribe;
+pub mod stream_reads;
 pub mod version;
 pub mod view_refresh;
 

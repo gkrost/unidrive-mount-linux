@@ -193,13 +193,15 @@ async fn run_async(
     // Subscribe to hydration events on a dedicated, self-re-establishing
     // stream. This is the mount-detection signal for the JVM and the feed for
     // `view.invalidated`: the cached attributes of what changed are dropped,
-    // all of them after a gap. Errors are non-fatal; the mount works without
-    // subscribing.
+    // all of them after a gap. The stream also carries `stream_ready` and the
+    // `completed` of the streamed cold reads. Errors are non-fatal; the mount
+    // works without subscribing.
     {
         let ipc_path = ipc_path.to_path_buf();
         let view = fs.view_cache();
+        let stream = fs.stream_reads();
         tokio::spawn(async move {
-            keep_view_fresh(&ipc_path, &auth, DEFAULT_RETRY_INTERVAL, view).await;
+            keep_view_fresh(&ipc_path, &auth, DEFAULT_RETRY_INTERVAL, view, stream).await;
         });
     }
 

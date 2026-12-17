@@ -319,6 +319,25 @@ impl ReconnectingIpcClient {
         no_retry_on_io!(self, rename(old_path, new_path))
     }
 
+    /// `hydration.open_read` with `"async":true,"stream":true`: the queued reply
+    /// comes at once and the read's story runs as events. A retry on a fresh
+    /// connection is safe: the engine cancels a pending read of a connection
+    /// that closed, so the retry starts the only live copy of this read.
+    pub async fn open_read_stream(
+        &mut self,
+        handle_id: &str,
+        path: &str,
+    ) -> Result<(), IpcError> {
+        retry_io_loop!(self, open_read_stream(handle_id, path))
+    }
+
+    /// `hydration.cancel` for one read handle, sent at the release of a streamed
+    /// handle still waiting for its download. Not retried: a lost cancel lets
+    /// the download run to its end, which is wasteful, never wrong.
+    pub async fn cancel_read(&mut self, path: &str, handle_id: &str) -> Result<(), IpcError> {
+        no_retry_on_io!(self, cancel_read(path, handle_id))
+    }
+
     // Deliberately NO `subscribe` method: a silent reconnect would hide the
     // events lost while the stream was down, so `subscribe::run_subscription`
     // re-establishes the stream itself and reports the gap.
