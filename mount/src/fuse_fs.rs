@@ -597,13 +597,11 @@ impl UnidriveFs {
             Errno::from(libc::EIO)
         })?;
         let mut size_was_stale = false;
-        if let Ok(meta) = file.metadata() {
-            if let Some(a) = self.attrs.lock().await.get_mut(&inode) {
-                size_was_stale = a.size != meta.len();
-                a.size = meta.len();
-                a.is_hydrated = true;
-                a.remote_mtime_ms = None;
-            }
+        if let Some((meta, a)) = file.metadata().ok().zip(self.attrs.lock().await.get_mut(&inode)) {
+            size_was_stale = a.size != meta.len();
+            a.size = meta.len();
+            a.is_hydrated = true;
+            a.remote_mtime_ms = None;
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         self.open_handles.lock().await.insert(
@@ -703,12 +701,12 @@ impl UnidriveFs {
                                 self.stream_reads.remove(&h.handle_id).await;
                                 // The download's checks passed: this copy is the
                                 // file now, and the attrs say so.
-                                if let Ok(meta) = h.file.metadata() {
-                                    if let Some(a) = self.attrs.lock().await.get_mut(&inode) {
-                                        a.size = meta.len();
-                                        a.is_hydrated = true;
-                                        a.remote_mtime_ms = None;
-                                    }
+                                if let Some((meta, a)) =
+                                    h.file.metadata().ok().zip(self.attrs.lock().await.get_mut(&inode))
+                                {
+                                    a.size = meta.len();
+                                    a.is_hydrated = true;
+                                    a.remote_mtime_ms = None;
                                 }
                                 Step::Switched
                             }

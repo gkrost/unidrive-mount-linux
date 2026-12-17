@@ -115,10 +115,11 @@ impl StreamReads {
                     return;
                 };
                 let mut opens = self.opens.lock().await;
-                if let Some(o) = opens.get_mut(handle_id) {
-                    if matches!(o.phase, Phase::Awaiting | Phase::Ready { .. }) {
-                        o.phase = Phase::Ready { staging_path: PathBuf::from(staging_path) };
-                    }
+                if let Some(o) = opens
+                    .get_mut(handle_id)
+                    .filter(|o| matches!(o.phase, Phase::Awaiting | Phase::Ready { .. }))
+                {
+                    o.phase = Phase::Ready { staging_path: PathBuf::from(staging_path) };
                 }
             }
             Some("completed") => {
