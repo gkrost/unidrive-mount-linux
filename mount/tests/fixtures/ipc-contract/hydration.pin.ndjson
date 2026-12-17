@@ -1,0 +1,6 @@
+{"verb":"hydration.pin","pattern":"docs/*"}
+{"ok":true,"pinned":0,"pinned_bytes":0}
+{"verb":"hydration.pin"}
+{"ok":false,"error":"missing_pattern"}
+{"verb":"hydration.pin","pattern":""}
+{"ok":false,"error":"invalid_pattern"}

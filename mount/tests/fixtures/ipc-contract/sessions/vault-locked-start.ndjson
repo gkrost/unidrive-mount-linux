@@ -1,0 +1,16 @@
+{"verb":"daemon.status"}
+{"ok":true,"protocol_version":2,"contract_level":38,"engine_version":"build-dependent (#554)","engine_build_time_ms":1792672265000,"mode":"mount","capabilities":["mount","hydration","enumerate","refresh","status","pause","open_write_create_handle_ids","vault-unlock:v1","vault-locked:v1"],"presence":{"policy":"off","enrolled":false},"uptime_ms":0,"clients_connected":1,"locked":true,"ipc":{"requests":{"daemon.status":1}}}
+{"verb":"hydration.stat","path":"/Documents/a.txt"}
+{"ok":false,"error":"vault_locked","message":"the vault is locked; unlock it first"}
+{"verb":"sync.subscribe"}
+{"ok":false,"error":"vault_locked","message":"the vault is locked; unlock it first"}
+{"verb":"auth.login","email":"user@example.com","password":"fixture-password"}
+{"ok":false,"error":"vault_locked","message":"the vault is locked; unlock it first"}
+{"verb":"refresh.run"}
+{"ok":false,"error":"vault_locked","message":"the vault is locked; unlock it first"}
+{"verb":"no.such.verb"}
+{"ok":false,"error":"unknown_verb"}
+{"verb":"vault.unlock","passphrase":"wrong-pass"}
+{"ok":false,"error":"vault_bad_passphrase"}
+{"verb":"daemon.status"}
+{"ok":true,"protocol_version":2,"contract_level":38,"engine_version":"build-dependent (#554)","engine_build_time_ms":1792672265000,"mode":"mount","capabilities":["mount","hydration","enumerate","refresh","status","pause","open_write_create_handle_ids","vault-unlock:v1","vault-locked:v1"],"presence":{"policy":"off","enrolled":false},"uptime_ms":0,"clients_connected":1,"locked":true,"ipc":{"requests":{"daemon.status":2,"vault.unlock":1}}}

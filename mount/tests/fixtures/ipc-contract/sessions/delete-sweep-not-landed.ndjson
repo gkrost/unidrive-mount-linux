@@ -1,0 +1,8 @@
+{"verb":"deletes.sweep_begin","count":1,"items_hash":"MWzCu9oMQQGCTIWAkVvGq3hOchQJMJVXyhbluMFi1jE"}
+{"ok":true,"sweep_id":"sw-1"}
+{"verb":"deletes.sweep_add","sweep_id":"sw-1","items":[{"op":"unlink","path":"/docs/provider-fails.txt"}]}
+{"ok":true,"sealed":true}
+{"verb":"hydration.unlink","path":"/docs/provider-fails.txt","sweep_id":"sw-1"}
+{"ok":false,"error":"provider_error","message":"the provider answered 500"}
+{"verb":"hydration.unlink","path":"/docs/provider-fails.txt","sweep_id":"sw-1"}
+{"ok":false,"error":"sweep_item_not_landed"}

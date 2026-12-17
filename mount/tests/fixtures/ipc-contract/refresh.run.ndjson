@@ -1,0 +1,10 @@
+{"verb":"refresh.run","reset":"true"}
+{"ok":false,"error":"invalid_reset"}
+{"verb":"refresh.run","reset":1}
+{"ok":false,"error":"invalid_reset"}
+{"verb":"refresh.run","reset":null}
+{"ok":false,"error":"invalid_reset"}
+{"verb":"refresh.run","force_delete":"yes"}
+{"ok":false,"error":"invalid_force_delete"}
+{"verb":"refresh.run"}
+{"ok":true,"job_id":"00000000-0000-0000-0000-000000000000"}

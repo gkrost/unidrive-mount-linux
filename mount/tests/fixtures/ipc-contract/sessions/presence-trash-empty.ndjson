@@ -1,0 +1,16 @@
+{"verb":"trash.empty","expected_count":2}
+{"ok":false,"error":"presence_required","verb":"trash.empty","enrolled":false}
+{"verb":"presence.challenge","target":"presence.enroll","params_hash":"AmWvirs6H5P2g8jIy5FPwIUmEtjBA7NlSHLSGtwlYXk"}
+{"ok":true,"nonce":"AAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expires_in_ms":60000}
+{"verb":"presence.enroll","public_key":"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAhA7apGaPjq4EwX6KLPXTHS-3S56itpTQAitfW-nfr4IcOWHNOD7EqE0LuaQZ1BEmkaDQglBHKTwjkoR6fbXZQYiUeTcaypd85EqE_47pn5YPdEVmggJZCLkmstzsz6khTybe1Wm-s0whFvPaHAnItzAxe7Kj_Tvu8upHrbfBBDxH9go2z6W0ovW28wM7Ix2QdVVK4PfNVfrpXAbk4BlDdo92-HeEK2FkwLUX00Fkm4GWXR0PgpZ8kKMdnRkB99U9HgA1NtOxHe7HyeUn1u5JI9fa6sduR6CUn67cA75wdbQstWMAtwW0znHOPmcsOrjBSTOKoOJ5ZfFrGmg9EdQt4QIDAQAB","nonce":"AAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","signature":"fI1aXIdU9CgQe3x8AX6AiuO_BBTnUwGirIseaN4ffp5SpavjVgGDul3Qj0LrP1e7VKY_S-n9PSUYff7ovXIn5U92DwGDotKxZFwHh-T5RlZP6Em63d_-heXehmAKAFtpcyFZBSP9WPhjIKtJyD6VIQ9wY6TmWA8bYbF2OZQBGxw_AORiae86LMOQNmEPNnvXQ1bZOK9Qrk5KjmEX12bh7CFpRWku2ALyMvt5HJ9gpwjezq2AzbGuMp9wDNvgNhrpSGPzoJ5gpFM_sAxgQS4dBNoxzowc2axHDp57o9HSe8Pt7bM4ddZp99q-UDoDkO1S0AdGTLzBHEYdkcNxkrhDPA","passphrase":"fixture-vault-pass-1"}
+{"ok":true,"rotated":false,"anchor":"TeKsDdNIXrIvXUmPIcerRBxf6AF19D7_dxOGMyBMv1A"}
+{"verb":"presence.challenge","target":"trash.purge","params_hash":"ZE7Mf5CduhSt9V7yVyuJGBtD7xeTXdCK9sXKm14jxwM"}
+{"ok":true,"nonce":"AAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expires_in_ms":60000}
+{"verb":"trash.empty","expected_count":2,"presence":{"nonce":"AAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","signature":"YR6PK5B9uzoIR3PVy1qVTx9U3NQiWFQR3D0Ro7qItWrPc_sxaMf2GogOQxKmHC8mNUToKxR1TOeyC_xGUZ0JzWzeLxYOAV2a2-F3_GXdlkRmLed8sNkQjkeP5p9HIxFaVMlFRQZlvIbnKYZZuoSo4aB8hPHwtBVVvnom-KCbaxoydoRh7F74t4FvWa1SMlJWY_VpCF0aNCUO8YMl3mGRlElKinMwLk6vOnAvI-_uR_tvtttTSKd8DiOhsXFwrGrgWFONlRPHChdifW10dj5tg2YK1nP4Fjv9oBiMx5lahnBGu3IbwBgARKs-PzWHKpjbsn7pR5yyJTQwqfxOufgVew"}}
+{"ok":false,"error":"presence_invalid","verb":"trash.empty"}
+{"verb":"presence.challenge","target":"trash.empty","params_hash":"ZE7Mf5CduhSt9V7yVyuJGBtD7xeTXdCK9sXKm14jxwM"}
+{"ok":true,"nonce":"AAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expires_in_ms":60000}
+{"verb":"trash.empty","expected_count":2,"presence":{"nonce":"AAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","signature":"GJwJfOaQupKCC1ts2VsC4jB-qWmT9gTsJjKEEw-v9ZIBvnWzbMuWdfjWO7Hiaqk6PZyX8fQ82BYphewRaZqqJT9IMRJ9N1EbH6GyPvF1aQa63xQUA6VJsefAMeuU6zIHaKSzJWyfK9bmTRAGNuK7y7H3GA9kw6e1vVNsEw-9Ar3-q39Z99xtWUqhUBgzF7hlp7jdj9igeEaEN_LOoqAwoh-0ki11_RHooZHwNHRH1YGeOjPljvk2IzJxQbKJERwVix-9gCeY0hGHIzIq3IIQM0GjUiWej_jvB5eyTHeKg0FuF3h1fNp2ua7_axI_9MoK_Cd636bDSqYpESiMF8JYgg"}}
+{"ok":true,"result":"emptied","count":2}
+{"verb":"trash.empty","expected_count":2,"presence":{"nonce":"AAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","signature":"GJwJfOaQupKCC1ts2VsC4jB-qWmT9gTsJjKEEw-v9ZIBvnWzbMuWdfjWO7Hiaqk6PZyX8fQ82BYphewRaZqqJT9IMRJ9N1EbH6GyPvF1aQa63xQUA6VJsefAMeuU6zIHaKSzJWyfK9bmTRAGNuK7y7H3GA9kw6e1vVNsEw-9Ar3-q39Z99xtWUqhUBgzF7hlp7jdj9igeEaEN_LOoqAwoh-0ki11_RHooZHwNHRH1YGeOjPljvk2IzJxQbKJERwVix-9gCeY0hGHIzIq3IIQM0GjUiWej_jvB5eyTHeKg0FuF3h1fNp2ua7_axI_9MoK_Cd636bDSqYpESiMF8JYgg"}}
+{"ok":false,"error":"presence_invalid","verb":"trash.empty"}

@@ -1,0 +1,10 @@
+{"verb":"deletes.sweep_begin","count":2,"items_hash":"pguEt6-tzwWu9okCjXa2aN_7ov5wNbDcTvb-j3UP9Fw"}
+{"ok":true,"sweep_id":"sw-1"}
+{"verb":"deletes.sweep_add","sweep_id":"sw-1","items":[{"op":"unlink","path":"/sweep/a.txt"}]}
+{"ok":true,"sealed":false,"received":1}
+{"verb":"hydration.unlink","path":"/sweep/a.txt","sweep_id":"sw-1"}
+{"ok":false,"error":"sweep_not_sealed"}
+{"verb":"deletes.sweep_add","sweep_id":"sw-1","items":[{"op":"unlink","path":"/sweep/x.txt"}]}
+{"ok":false,"error":"sweep_mismatch"}
+{"verb":"hydration.unlink","path":"/sweep/a.txt","sweep_id":"sw-1"}
+{"ok":false,"error":"sweep_unknown"}

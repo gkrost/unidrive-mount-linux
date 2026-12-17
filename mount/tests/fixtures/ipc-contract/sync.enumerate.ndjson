@@ -1,0 +1,8 @@
+{"verb":"sync.enumerate","reset":"true"}
+{"ok":false,"error":"invalid_reset"}
+{"verb":"sync.enumerate","reset":1}
+{"ok":false,"error":"invalid_reset"}
+{"verb":"sync.enumerate","reset":null}
+{"ok":false,"error":"invalid_reset"}
+{"verb":"sync.enumerate"}
+{"ok":true,"job_id":"00000000-0000-0000-0000-000000000000"}

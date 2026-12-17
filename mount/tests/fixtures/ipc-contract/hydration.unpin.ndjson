@@ -1,0 +1,6 @@
+{"verb":"hydration.unpin","pattern":"docs/*"}
+{"ok":true,"unpinned":0}
+{"verb":"hydration.unpin","pattern":"never/*"}
+{"ok":false,"error":"no_such_rule"}
+{"verb":"hydration.unpin"}
+{"ok":false,"error":"missing_pattern"}

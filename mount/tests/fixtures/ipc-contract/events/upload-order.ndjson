@@ -1,0 +1,5 @@
+{"event":"queued","path":"/docs/report.docx","handle_id":"h1"}
+{"event":"uploading","path":"/docs/report.docx","handle_id":"h1","bytes_done":0,"bytes_total":65536}
+{"event":"hydrating","path":"/docs/report.docx"}
+{"event":"uploading","path":"/docs/report.docx","handle_id":"h1","bytes_done":65536,"bytes_total":65536}
+{"event":"completed","path":"/docs/report.docx","handle_id":"h1","direction":"upload","ok":true}

@@ -1,0 +1,6 @@
+{"verb":"deletes.sweep_add","sweep_id":"no-such","items":[{"op":"unlink","path":"/sweep/a.txt"}]}
+{"ok":false,"error":"sweep_unknown"}
+{"verb":"deletes.sweep_add","sweep_id":"sw-2","items":[{"op":"unlink","path":"/docs/.."}]}
+{"ok":false,"error":"invalid_items"}
+{"verb":"deletes.sweep_add","sweep_id":"sw-2","items":[{"op":"unlink","path":"/sweep/a.txt"}]}
+{"ok":true,"sealed":true}

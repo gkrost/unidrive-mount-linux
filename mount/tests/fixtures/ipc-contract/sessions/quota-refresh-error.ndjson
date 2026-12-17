@@ -1,0 +1,2 @@
+{"verb":"quota.refresh"}
+{"ok":true,"quota":{"used_bytes":null,"total_bytes":null,"fetched_at_ms":null,"stale":true,"error":"ProviderException: the stub's quota endpoint failed"},"from_cache":true}

@@ -1,0 +1,1 @@
+{"event":"warning","profile":"personal","message":"sync_root changed from '/home/u/Old' to '/home/u/OneDrive'. The state DB still indexes the old tree and would produce spurious del-remote actions.","token":"sync_root_changed_tripped","guard":{"stored_root":"/home/u/Old","current_root":"/home/u/OneDrive"},"timestamp":"2026-11-28T12:00:00Z"}

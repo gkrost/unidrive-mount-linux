@@ -1,0 +1,6 @@
+{"verb":"trash.restore"}
+{"ok":false,"error":"missing_id"}
+{"verb":"trash.restore","id":42}
+{"ok":false,"error":"missing_id"}
+{"verb":"trash.restore","id":"t1"}
+{"ok":false,"error":"unsupported"}

@@ -1,0 +1,6 @@
+{"verb":"trash.list"}
+{"ok":false,"error":"unsupported"}
+{"verb":"trash.list","prefix":"/Docs","limit":10}
+{"ok":false,"error":"unsupported"}
+{"verb":"trash.list","limit":"x"}
+{"ok":false,"error":"unsupported"}

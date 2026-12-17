@@ -1,0 +1,6 @@
+{"verb":"trash.purge"}
+{"ok":false,"error":"unsupported"}
+{"verb":"trash.purge","ids":["t1"]}
+{"ok":false,"error":"unsupported"}
+{"verb":"trash.purge","ids":[]}
+{"ok":false,"error":"unsupported"}

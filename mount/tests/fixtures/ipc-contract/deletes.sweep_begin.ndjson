@@ -1,0 +1,10 @@
+{"verb":"deletes.sweep_begin","count":2,"items_hash":"pguEt6-tzwWu9okCjXa2aN_7ov5wNbDcTvb-j3UP9Fw"}
+{"ok":true,"sweep_id":"sw-1"}
+{"verb":"deletes.sweep_begin","count":1,"items_hash":"siQIjmaWlNJ4fqMiwmrrnae-gW5KDpmubLR1eflBo5Q"}
+{"ok":true,"sweep_id":"sw-2"}
+{"verb":"deletes.sweep_begin","count":0,"items_hash":"siQIjmaWlNJ4fqMiwmrrnae-gW5KDpmubLR1eflBo5Q"}
+{"ok":false,"error":"invalid_count"}
+{"verb":"deletes.sweep_begin","count":1}
+{"ok":false,"error":"invalid_items_hash"}
+{"verb":"deletes.sweep_begin","count":1,"items_hash":"not-base64!"}
+{"ok":false,"error":"invalid_items_hash"}

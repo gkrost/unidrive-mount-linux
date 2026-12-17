@@ -1,0 +1,6 @@
+{"verb":"uploads.parent_gone.resolve"}
+{"ok":false,"error":"missing_folder"}
+{"verb":"uploads.parent_gone.resolve","folder":"/Photos"}
+{"ok":false,"error":"invalid_action"}
+{"verb":"uploads.parent_gone.resolve","folder":"/Photos","action":"delete"}
+{"ok":false,"error":"invalid_action"}

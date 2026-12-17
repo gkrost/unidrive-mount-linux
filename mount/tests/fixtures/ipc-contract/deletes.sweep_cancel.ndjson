@@ -1,0 +1,8 @@
+{"verb":"deletes.sweep_cancel","sweep_id":"no-such"}
+{"ok":false,"error":"sweep_unknown"}
+{"verb":"deletes.sweep_cancel"}
+{"ok":false,"error":"missing_sweep_id"}
+{"verb":"deletes.sweep_cancel","sweep_id":"sw-2"}
+{"ok":true}
+{"verb":"deletes.sweep_cancel","sweep_id":"sw-2"}
+{"ok":false,"error":"sweep_unknown"}

@@ -1,0 +1,8 @@
+{"verb":"hydration.list","prefix":"/"}
+{"ok":false,"error":"wrong_mode"}
+{"verb":"hydration.open_read","handle_id":"h1","path":"/docs/report.txt"}
+{"ok":false,"error":"wrong_mode"}
+{"verb":"sync.enumerate"}
+{"ok":false,"error":"wrong_mode"}
+{"verb":"scope.set","included":["/A"],"version":"v"}
+{"ok":false,"error":"wrong_mode"}
