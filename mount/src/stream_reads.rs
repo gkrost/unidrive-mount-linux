@@ -152,7 +152,11 @@ impl StreamReads {
 
     /// The event stream dropped events (a `lost` line) or was re-established
     /// (gap): an open still waiting may have missed its outcome and ends, so
-    /// no staging byte outlives the news about it.
+    /// no staging byte outlives the news about it. The cost of the strict
+    /// rule: on a busy profile whose subscriber drops events, cold opens end
+    /// that a daemon which kept every `completed` could have served whole —
+    /// the engine only ever drops progress, never an outcome, so the rule
+    /// trades that for never serving past an unknown ending.
     pub async fn on_gap(&self) {
         let mut opens = self.opens.lock().await;
         for (handle_id, o) in opens.iter_mut() {
