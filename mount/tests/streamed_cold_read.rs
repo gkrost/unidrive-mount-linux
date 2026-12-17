@@ -552,6 +552,106 @@ async fn without_the_capability_the_mount_keeps_the_whole_file_open_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_streamed_handle_cancels_its_download_when_nobody_else_waits() {
+    let story = Story::spawn(b"hel");
+    let rig = rig(
+        &listing(&[("/foo.txt", 5, false)]),
+        &with_stream_capability(),
+        &queued_reply(),
+        story.scripts(),
+    )
+    .await;
+
+    let p = rig.path.join("foo.txt");
+    tokio::task::spawn_blocking(move || {
+        let mut f = std::fs::File::open(&p).unwrap();
+        let mut buf = [0u8; 5];
+        let n = f.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hel");
+        // The reader goes away: its release ends the download.
+    })
+    .await
+    .unwrap();
+
+    rig.wait_for("the release cancels the download", || async {
+        rig.daemon
+            .recorded_requests()
+            .await
+            .iter()
+            .any(|r| r.contains(r#""verb":"hydration.cancel""#))
+    })
+    .await;
+    let recorded = rig.daemon.recorded_requests().await;
+    let cancel = recorded
+        .iter()
+        .find(|r| r.contains(r#""verb":"hydration.cancel""#))
+        .expect("cancel recorded");
+    assert!(
+        cancel.contains(r#""path":"/foo.txt""#) && cancel.contains(r#""handle_id":"rh-1""#),
+        "the cancel names the path and the handle: {cancel}"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_streamed_handle_keeps_the_download_while_another_reader_waits() {
+    let story = Story::spawn(b"hel");
+    let rig = rig(
+        &listing(&[("/foo.txt", 5, false)]),
+        &with_stream_capability(),
+        &queued_reply(),
+        story.scripts(),
+    )
+    .await;
+
+    let p = rig.path.join("foo.txt");
+    let (a, b) = tokio::task::spawn_blocking(move || {
+        let read_prefix = |f: &mut std::fs::File| {
+            let mut buf = [0u8; 5];
+            let n = f.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"hel");
+        };
+        let mut a = std::fs::File::open(&p).unwrap();
+        read_prefix(&mut a);
+        let mut b = std::fs::File::open(&p).unwrap();
+        read_prefix(&mut b);
+        (a, b)
+    })
+    .await
+    .unwrap();
+
+    // The first reader goes away; the second still waits for the download.
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancels = rig
+        .daemon
+        .recorded_requests()
+        .await
+        .iter()
+        .filter(|r| r.contains(r#""verb":"hydration.cancel""#))
+        .count();
+    assert_eq!(cancels, 0, "the download runs on for the second reader");
+
+    // The last reader goes away: now the download is cancelled.
+    drop(b);
+    rig.wait_for("the last release cancels the download", || async {
+        rig.daemon
+            .recorded_requests()
+            .await
+            .iter()
+            .any(|r| r.contains(r#""verb":"hydration.cancel""#))
+    })
+    .await;
+    let recorded = rig.daemon.recorded_requests().await;
+    let cancel = recorded
+        .iter()
+        .find(|r| r.contains(r#""verb":"hydration.cancel""#))
+        .expect("cancel recorded");
+    assert!(cancel.contains(r#""handle_id":"rh-2""#), "the cancel names the last reader's handle: {cancel}");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_warm_file_completes_the_streamed_open_from_cache_path_without_stream_ready() {
     let story = Story::spawn(b"");
     let rig = rig(
