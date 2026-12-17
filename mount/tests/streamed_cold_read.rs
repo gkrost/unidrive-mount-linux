@@ -341,6 +341,17 @@ impl Rig {
     /// handle either way, which aborts the pending requests.
     async fn take_down(&self) {
         let Some(mount) = self.mount.lock().await.take() else { return };
+        // A pending FUSE request would block umount(2) — and the spawn of its
+        // fusermount3 helper — for ever, so the kernel connection is aborted
+        // first: the abort is owner-writable on unprivileged mounts, it fails
+        // the pending request, which unwinds the reader waiting on it, and the
+        // unmount then runs free.
+        if let Some(minor) = fuse_connection_minor(&self.path) {
+            let abort = format!("/sys/fs/fuse/connections/{minor}/abort");
+            if let Err(e) = std::fs::write(&abort, b"1") {
+                eprintln!("test teardown: abort of {abort} failed: {e}");
+            }
+        }
         match tokio::time::timeout(UNMOUNT_WAIT, mount.unmount()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("test teardown: unmount failed: {e}"),
@@ -428,6 +439,20 @@ impl<R: Send + 'static> Waiter<R> {
         rig.take_down().await;
         panic!("the mount did not answer within {MOUNT_WAIT:?}: {what}");
     }
+}
+
+/// The kernel's fuse connection id (the device minor of the mount) for the
+/// mount point `path`, from `/proc/self/mountinfo`; its `abort` attribute is
+/// owner-writable on an unprivileged mount.
+fn fuse_connection_minor(path: &Path) -> Option<u32> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    for line in info.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() > 4 && fields[4] == path.as_os_str().to_string_lossy() {
+            return fields[2].split(':').nth(1)?.parse().ok();
+        }
+    }
+    None
 }
 
 // --- canned line builders ---------------------------------------------------
@@ -889,4 +914,90 @@ async fn a_retried_streamed_open_survives_the_first_attempt_cancelled() {
     }
     assert!(opens[0].contains(r#""handle_id":"rh-1-1""#), "the first attempt carries its own id: {}", opens[0]);
     assert!(opens[1].contains(r#""handle_id":"rh-1-2""#), "the retry carries a fresh id: {}", opens[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shrinking_staging_file_ends_the_read_with_version_changed() {
+    // The download restarts under a waiting reader: the staging file shrinks
+    // below what a read already served, and the handle ends instead of serving
+    // another attempt's bytes.
+    let story = Story::spawn(b"hel");
+    let staging = story.staging.clone();
+    let rig = rig(
+        &listing(&[("/foo.txt", 5, false)]),
+        &with_stream_capability(),
+        &queued_reply(),
+        story.scripts(),
+    )
+    .await;
+
+    let p = rig.path.join("foo.txt");
+    let mut f = rig
+        .drive("open and read the staged prefix", move || {
+            let mut f = std::fs::File::open(&p).unwrap();
+            let mut buf = [0u8; 5];
+            let first = f.read(&mut buf).unwrap();
+            assert_eq!(&buf[..first], b"hel");
+            f
+        })
+        .await;
+
+    // A read past the prefix waits; under it, the download starts over.
+    let waiter = rig.drive_detached(move || {
+        let mut buf = [0u8; 5];
+        f.read(&mut buf).map_err(|e| e.raw_os_error().unwrap_or(0))
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut staged = std::fs::OpenOptions::new().write(true).open(&staging).unwrap();
+    staged.set_len(1).expect("truncate the staging file under the reader");
+    let verdict = waiter.wait(&rig, "read past the truncated staging file").await;
+    rig.finish().await;
+
+    assert_eq!(verdict, Err(libc::EIO), "the shrunk staging file ends the read");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_stream_ready_switches_the_read_to_the_new_file() {
+    // The download changed its staging file before a byte was readable: the
+    // latest `stream_ready` names the file to read, and the read follows it.
+    let story = Story::spawn(b"hel");
+    let newer = tempfile::tempdir().unwrap();
+    let staging_b = newer.path().join("foo.txt.staging-2");
+    std::fs::write(&staging_b, b"LOL").unwrap();
+    let scripts = vec![
+        EventScript {
+            trigger_verb: "hydration.open_read",
+            delay_ms: 0,
+            lines: vec![stream_ready_line(&story.staging, 5)],
+            from_request: 1,
+        },
+        EventScript {
+            trigger_verb: "hydration.open_read",
+            delay_ms: 150,
+            lines: vec![stream_ready_line(&staging_b, 5)],
+            from_request: 1,
+        },
+    ];
+    let rig = rig(
+        &listing(&[("/foo.txt", 5, false)]),
+        &with_stream_capability(),
+        &queued_reply(),
+        scripts,
+    )
+    .await;
+
+    let p = rig.path.join("foo.txt");
+    let mut f = rig.drive("open the streamed file", move || std::fs::File::open(&p)).await.unwrap();
+    // The second `stream_ready` lands while the handle is open.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let got = rig
+        .drive("read after the second stream_ready", move || {
+            let mut buf = [0u8; 5];
+            let n = f.read(&mut buf).expect("read the renamed staging file");
+            buf[0..n].to_vec()
+        })
+        .await;
+    rig.finish().await;
+
+    assert_eq!(got, b"LOL", "the read follows the latest staging file");
 }
