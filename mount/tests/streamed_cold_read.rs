@@ -1001,3 +1001,59 @@ async fn a_second_stream_ready_switches_the_read_to_the_new_file() {
 
     assert_eq!(got, b"LOL", "the read follows the latest staging file");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_engine_swapped_for_one_without_the_capability_takes_the_whole_file_open_read() {
+    // The capability is probed once per mount; a daemon replaced by a build
+    // without `hydration.open_read_stream` answers the streamed request as
+    // something else. The next cold open must re-probe once and take the
+    // whole-file open_read instead of failing every cold open from then on.
+    let story = Story::spawn(b"hel");
+    let rig = rig(
+        &listing(&[("/foo.txt", 5, false), ("/bar.txt", 5, false)]),
+        &with_stream_capability(),
+        &queued_reply(),
+        story.scripts(),
+    )
+    .await;
+
+    let foo = rig.path.join("foo.txt");
+    let prefix = rig
+        .drive("open and read the staged prefix", move || {
+            let mut f = std::fs::File::open(&foo).unwrap();
+            let mut buf = [0u8; 5];
+            let n = f.read(&mut buf).unwrap();
+            (n, buf[0..n].to_vec())
+        })
+        .await;
+
+    // The swap: no stream capability, and open_read answers whole-file.
+    rig.daemon.set_reply("daemon.status", &without_stream_capability());
+    rig.daemon.set_reply("hydration.open_read", &whole_file_reply(&story.cache));
+    let bar = rig.path.join("bar.txt");
+    let body = rig.drive("read bar after the swap", move || std::fs::read(&bar)).await.ok();
+    let opens: Vec<String> = rig
+        .daemon
+        .recorded_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.contains(r#""verb":"hydration.open_read""#))
+        .collect();
+    rig.finish().await;
+
+    assert_eq!((prefix.0, prefix.1.as_slice()), (3, &b"hel"[..]), "the streamed open works before the swap");
+    assert_eq!(body.as_deref(), Some(&b"hello"[..]), "the whole-file open_read serves the cache file after the swap");
+    // The refused streamed attempt of bar.txt still carries the flags; the
+    // fallback that answered the open does not.
+    assert_eq!(opens.len(), 3, "one streamed open, one refused attempt, one fallback: {opens:?}");
+    assert!(
+        opens[1].contains(r#""async":true"#) && opens[1].contains(r#""stream":true"#),
+        "the first try after the swap still streams: {}",
+        opens[1]
+    );
+    assert!(
+        !opens[2].contains(r#""async""#) && !opens[2].contains(r#""stream""#),
+        "the fallback takes the whole-file open_read: {}",
+        opens[2]
+    );
+}

@@ -114,6 +114,17 @@ impl OpenHandle {
     }
 }
 
+/// Why a streamed open did not come to an answer.
+enum StreamOpenFail {
+    Errno(Errno),
+    /// The engine answered the streamed request as something else (no
+        /// `queued`): it may have been replaced by a build without the
+    /// capability, and the caller re-probes once and falls back to the
+    /// whole-file open_read.
+    StreamRefused,
+    }
+
+
 /// Open flag: reads and writes of this open bypass the kernel's page cache and
 /// its idea of the file size.
 const FOPEN_DIRECT_IO: u32 = 1;
@@ -499,7 +510,7 @@ impl UnidriveFs {
     /// engine's own copy of the dropped attempt is gone with its connection.
     /// The handle keeps the id of the attempt that answered: `close_handle` and
     /// `hydration.cancel` must name it.
-    async fn open_stream(&self, inode: u64, handle_id: String, path: String) -> Result<ReplyOpen> {
+    async fn open_stream(&self, inode: u64, handle_id: String, path: String) -> std::result::Result<ReplyOpen, StreamOpenFail> {
         let mut attempt = 0;
         let attempt_id = loop {
             attempt += 1;
@@ -517,7 +528,10 @@ impl UnidriveFs {
                     tracing::warn!(error=%e, path=%path, handle_id=%attempt_id, "streamed open_read failed");
                     let retry = matches!(e, IpcError::Io(_) | IpcError::Timeout(_)) && attempt < Self::STREAM_OPEN_ATTEMPTS;
                     if !retry {
-                        return Err(ipc_error_to_errno(e));
+                        return match e {
+                            IpcError::Malformed(_) => Err(StreamOpenFail::StreamRefused),
+                            e => Err(StreamOpenFail::Errno(ipc_error_to_errno(e))),
+                        };
                     }
                 }
             }
@@ -526,20 +540,23 @@ impl UnidriveFs {
             match self.stream_reads.phase(&attempt_id).await {
                 Some(Phase::Awaiting) => tokio::time::sleep(STREAM_POLL).await,
                 Some(Phase::Ready { staging_path }) => {
-                    return self.open_staged(inode, attempt_id, path, staging_path).await
+                    return self.open_staged(inode, attempt_id, path, staging_path).await.map_err(StreamOpenFail::Errno)
                 }
                 // A read the cache serves: no `stream_ready` ever comes, the
                 // outcome names the file.
                 Some(Phase::Done { cache_path }) => {
                     self.stream_reads.remove(&attempt_id).await;
-                    return self.open_completed_cache(inode, attempt_id, path, cache_path).await;
+                    return self
+                        .open_completed_cache(inode, attempt_id, path, cache_path)
+                        .await
+                        .map_err(StreamOpenFail::Errno);
                 }
                 Some(Phase::Failed(token)) => {
                     self.stream_reads.remove(&attempt_id).await;
                     tracing::warn!(path=%path, handle_id=%attempt_id, error=%token, "streamed open_read failed");
-                    return Err(ipc_error_to_errno(IpcError::ServerError(token)));
+                    return Err(StreamOpenFail::Errno(ipc_error_to_errno(IpcError::ServerError(token))));
                 }
-                None => return Err(Errno::from(libc::EIO)),
+                None => return Err(StreamOpenFail::Errno(Errno::from(libc::EIO))),
             }
         }
     }
@@ -1286,12 +1303,26 @@ impl Filesystem for UnidriveFs {
             self.ipc.lock().await.open_write_begin(&path, Some(&handle_id)).await
                 .map_err(namespace_err_to_errno)?
                 .cache_path
-        } else if !writable && self.stream_offered().await {
-            // The streamed cold read: the request answers `queued` at once, the
-            // download runs on the daemon, and the open is answered from the
-            // staging file a `stream_ready` event names (see `open_stream`).
-            return self.open_stream(inode, handle_id, path).await;
         } else {
+            if !writable && self.stream_offered().await {
+                // The streamed cold read: the request answers `queued` at once, the
+                // download runs on the daemon, and the open is answered from the
+                // staging file a `stream_ready` event names (see `open_stream`).
+                match self.open_stream(inode, handle_id.clone(), path.clone()).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(StreamOpenFail::Errno(e)) => return Err(e),
+                    Err(StreamOpenFail::StreamRefused) => {
+                        // The reply was not `queued`: the daemon may have been
+                        // replaced by a build without the capability. Re-probe
+                        // once; still offered, the malformed reply is the failure.
+                        *self.stream_cap.lock().await = None;
+                        if self.stream_offered().await {
+                            return Err(Errno::from(libc::EIO));
+                        }
+                        tracing::warn!(path=%path, "daemon no longer offers the stream capability; the whole-file open_read takes over");
+                    }
+                }
+            }
             // open_read drives the JVM-side hydrate-on-cache-miss download. A
             // failure here (expired auth, 404, network) returns an IpcError that
             // ipc_error_to_errno otherwise collapses to a bare EIO with no
