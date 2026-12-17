@@ -118,12 +118,11 @@ impl OpenHandle {
 enum StreamOpenFail {
     Errno(Errno),
     /// The engine answered the streamed request as something else (no
-        /// `queued`): it may have been replaced by a build without the
+    /// `queued`): it may have been replaced by a build without the
     /// capability, and the caller re-probes once and falls back to the
     /// whole-file open_read.
     StreamRefused,
-    }
-
+}
 
 /// Open flag: reads and writes of this open bypass the kernel's page cache and
 /// its idea of the file size.
