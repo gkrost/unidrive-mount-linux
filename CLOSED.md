@@ -1,6 +1,6 @@
 # Closed
 
-Things that were done. Append new entries when items move out of `BACKLOG.md`.
+Things that were done. Append an entry when an issue is closed. Older entries name `BACKLOG.md`, which GitHub issues replaced, and `../unidrive`, the former checkout name of the engine repo [universal-drive-core](https://github.com/gkrost/universal-drive-core).
 
 ## Initial
 
