@@ -11,9 +11,10 @@ const USAGE: &str =
      \x20\x20--cache <path>   LocalCache root for crash-recovery scan at startup.\n\
      \x20\x20                 Defaults to $XDG_CACHE_HOME/unidrive/hydration, or\n\
      \x20\x20                 $HOME/.cache/unidrive/hydration if XDG_CACHE_HOME unset.\n\
-     \x20\x20--lock <path>    Per-profile lock file. When supplied, the co-daemon\n\
-     \x20\x20                 acquires its own flock(2) on this path for the session,\n\
-     \x20\x20                 closing the kill -9 race with the JVM-side ProcessLock.\n\
+     \x20\x20--lock <path>    Lock file, created if missing. The co-daemon holds an\n\
+     \x20\x20                 exclusive flock(2) on it for the session and refuses to\n\
+     \x20\x20                 start if another process holds one. Keeps out a second\n\
+     \x20\x20                 co-daemon, not the daemon (which locks with fcntl).\n\
      \x20\x20--ipc-token-file <path>\n\
      \x20\x20                 The profile's IPC token file (ipc.token, scope full).\n\
      \x20\x20                 Read again on every connect; every connection runs\n\

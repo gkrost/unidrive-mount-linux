@@ -1,11 +1,9 @@
 //! Co-daemon-side profile flock(2) integration tests.
 //!
-//! Load-bearing per `../unidrive/docs/dev/specs/mount-sync-mode-mutex-design.md`
-//! §4 R4 option (b): the Rust co-daemon acquires its own `flock(2)` on the
-//! per-profile `.lock` file for the duration of the FUSE session. The kernel
-//! releases the lock on process exit (orderly OR via SIGKILL), so a
-//! `kill -9 <jvm-pid>` no longer leaves a JVM-released-but-mount-alive
-//! window for a contending sync process to slip into.
+//! With `--lock`, the co-daemon holds an exclusive `flock(2)` on the given
+//! file for the duration of the FUSE session; the kernel releases it on process
+//! exit (orderly OR via SIGKILL). It excludes a second co-daemon. It does not
+//! exclude the JVM, whose `ProcessLock` is an `fcntl` lock.
 //!
 //! Test A asserts the binary holds the lock while running.
 //! Test B asserts the binary refuses startup when the lock is pre-held.

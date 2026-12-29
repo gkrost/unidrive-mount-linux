@@ -140,13 +140,10 @@ async fn run_async(
         .await
         .map_err(|e| format!("failed to connect IPC at {}: {e}", ipc_path.display()))?;
 
-    // Per spec §4 R4 option (b): acquire the co-daemon-side flock on the
-    // per-profile .lock file AFTER the IPC connect (so we know the JVM is
-    // up) but BEFORE the FUSE mount goes live. Holding the lock across
-    // MountHandle::unmount closes the kill -9 race: if the JVM parent dies,
-    // the kernel keeps the co-daemon's lock alive until /this/ process
-    // exits, preventing a fresh `sync --watch` from racing into ~/Onedrive
-    // while the FUSE mount is still serving.
+    // `--lock`: take the flock AFTER the IPC connect (so we know the JVM is
+    // up) but BEFORE the FUSE mount goes live, and hold it across
+    // MountHandle::unmount. It keeps out a second co-daemon on the same file.
+    // It does not keep out a JVM: see `ProfileLock`.
     tracing::info!(
         mount=%mount_path.display(),
         ipc=%ipc_path.display(),

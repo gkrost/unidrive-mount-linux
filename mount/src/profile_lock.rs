@@ -47,9 +47,13 @@ impl ProfileLock {
     ///
     /// The lock is held for the lifetime of the returned `ProfileLock`. The
     /// kernel releases it on FD close — i.e. on `Drop`, or on process exit
-    /// (orderly or via SIGKILL). That kernel-on-exit release is the load
-    /// bearing property: spec §4 R4 closes the `kill -9 <jvm-pid>` window
-    /// by giving the co-daemon its own lock that outlives the JVM parent.
+    /// (orderly or via SIGKILL).
+    ///
+    /// This excludes other `flock` holders only, such as a second co-daemon.
+    /// The JVM-side `ProcessLock` is a Java `FileLock`, which on Linux is an
+    /// `fcntl` record lock; on a local file system the two kinds do not
+    /// conflict. So this lock does not stop a new daemon or `sync` from
+    /// starting while the mount is still serving after a `kill -9` of the JVM.
     pub fn acquire(path: &Path) -> Result<Self, ProfileLockError> {
         let file = OpenOptions::new()
             .create(true)
