@@ -10,6 +10,16 @@ pub const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Default total budget for reconnection attempts before surfacing the error.
 pub const DEFAULT_RETRY_BUDGET: Duration = Duration::from_secs(60);
 
+/// The pauses before a safe-to-repeat verb is sent again after its connection
+/// broke. One attempt more than there are pauses, then the error is returned:
+/// a daemon that accepts and closes without a reply must not be asked for ever.
+const RETRY_PAUSES: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(800),
+    Duration::from_secs(2),
+];
+
 /// Retry interval of the first connect at startup.
 pub const STARTUP_CONNECT_INTERVAL: Duration = Duration::from_millis(250);
 /// Total budget of the first connect at startup: the daemon's listener may
@@ -179,22 +189,28 @@ async fn open(socket: &Path, auth: Option<&IpcAuth>, deadline: Duration) -> Resu
 }
 
 // Three macro_rules! helpers that collapse the per-verb boilerplate into one
-// line each. Idempotent reads get `retry_io_loop!` (retry on IpcError::Io);
+// line each. Verbs that are safe to repeat get `retry_io_loop!` (retry on
+// IpcError::Io, with the growing pauses of `RETRY_PAUSES`);
 // `open_write` gets `retry_once_on_io!` (one more try on a fresh connection);
 // the other mutating verbs get `no_retry_on_io!` (surface the error,
 // invalidate connection). See each call site for the verb name used to
 // generate the trace breadcrumb.
 macro_rules! retry_io_loop {
     ($self:expr, $method:ident($($arg:expr),*)) => {{
+        let mut pauses = RETRY_PAUSES.iter();
         loop {
             $self.ensure_connected().await?;
             let c = $self.inner.as_mut().expect("ensure_connected guarantees Some");
             match c.$method($($arg),*).await {
                 Ok(v) => return Ok(v),
-                Err(IpcError::Io(_)) => {
-                    tracing::warn!(concat!("reconnect: Io error on ", stringify!($method), ", retrying"));
+                Err(IpcError::Io(e)) => {
                     $self.inner = None;
-                    continue;
+                    let Some(pause) = pauses.next() else {
+                        tracing::warn!(error=%e, concat!("reconnect: Io error on ", stringify!($method), " again, giving up"));
+                        return Err(IpcError::Io(e));
+                    };
+                    tracing::warn!(error=%e, ?pause, concat!("reconnect: Io error on ", stringify!($method), ", retrying"));
+                    tokio::time::sleep(*pause).await;
                 }
                 // Not retried (the daemon is not answering), but the
                 // connection is out of step: drop it so the next call
