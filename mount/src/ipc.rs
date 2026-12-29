@@ -34,8 +34,10 @@ impl IpcError {
 }
 
 /// Longest inbound line (reply or event) the client buffers, so an unbounded
-/// `list` reply can't OOM the co-daemon.
-const MAX_INBOUND_LINE_BYTES: u64 = 4 * 1024 * 1024;
+/// `list` reply can't OOM the co-daemon. The engine's own client reads lines up
+/// to the same length (`IpcLineClient.DEFAULT_MAX_LINE_BYTES`); `list` has no
+/// paging, so a lower bound here makes a large directory unreadable.
+const MAX_INBOUND_LINE_BYTES: u64 = 64 * 1024 * 1024;
 
 enum InboundLine {
     Eof,

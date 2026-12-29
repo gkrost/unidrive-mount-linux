@@ -1,5 +1,6 @@
-//! A reply (or event) line over the 4 MiB inbound bound must not leave its
+//! A reply (or event) line over the 64 MiB inbound bound must not leave its
 //! remainder in the socket: the next request would read it as its own reply.
+//! A long reply within the bound (a directory of many entries) is read whole.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,9 +11,9 @@ use tokio::net::UnixListener;
 use unidrive_mount::ipc::{IpcClient, IpcError};
 use unidrive_mount::reconnect::ReconnectingIpcClient;
 
-const OVER_LIMIT: usize = 5 * 1024 * 1024;
+const OVER_LIMIT: usize = 65 * 1024 * 1024;
 
-// A failed assertion must not print a 4 MiB reply.
+// A failed assertion must not print a 64 MiB reply.
 fn brief<T: std::fmt::Debug>(v: &T) -> String {
     format!("{v:?}").chars().take(200).collect()
 }
@@ -63,14 +64,33 @@ fn oversized_json_line() -> Vec<u8> {
     line
 }
 
-// The cut at 4 MiB falls inside a two-byte character.
+// The cut at 64 MiB falls inside a two-byte character.
 fn oversized_multibyte_line() -> Vec<u8> {
-    let mut line = br#"{"ok":true,"cache_path":"x"#.to_vec();
-    while line.len() < OVER_LIMIT {
-        line.extend_from_slice("\u{00e4}".as_bytes());
-    }
+    let mut line = br#"{"ok":true,"cache_path":""#.to_vec();
+    line.extend_from_slice("\u{00e4}".repeat(OVER_LIMIT / 2).as_bytes());
+    assert_eq!(line[64 * 1024 * 1024 - 1], 0xc3, "the bound must cut a character in two");
     line.extend_from_slice(b"\"}\n");
     line
+}
+
+#[tokio::test]
+async fn the_listing_of_a_very_large_directory_is_read() {
+    const ENTRIES: usize = 60_000;
+    let entries: Vec<String> = (0..ENTRIES)
+        .map(|i| {
+            format!(
+                r#"{{"path":"/photos/a file name of an ordinary length {i:06}.jpg","size":1,"mtime_ms":1,"hydrated":false,"folder":false}}"#
+            )
+        })
+        .collect();
+    let line = format!("{{\"ok\":true,\"entries\":[{}]}}\n", entries.join(",")).into_bytes();
+    assert!(line.len() > 4 * 1024 * 1024, "{} bytes", line.len());
+    let (socket, _accepted, _dir) = spawn_daemon(line).await;
+    let mut client = IpcClient::connect(&socket).await.unwrap();
+
+    let listed = client.list("/photos").await;
+    let listed = listed.unwrap_or_else(|e| panic!("{}", brief(&e)));
+    assert_eq!(listed.len(), ENTRIES);
 }
 
 #[tokio::test]
@@ -99,7 +119,7 @@ async fn reply_cut_inside_a_multibyte_character_is_discarded_the_same_way() {
 }
 
 // An idempotent verb is retried on an `Io` error: an oversized reply must not
-// be one, or `list` would re-fetch the same 5 MiB for ever.
+// be one, or `list` would re-fetch the same 65 MiB.
 #[tokio::test]
 async fn reconnecting_client_does_not_retry_an_oversized_reply() {
     let (socket, accepted, _dir) = spawn_daemon(oversized_multibyte_line()).await;
