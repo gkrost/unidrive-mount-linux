@@ -155,14 +155,14 @@ pub struct ListEntry {
 // on the parent directory. Folder sizes are cosmetic and files re-report
 // their true size on open, so clamping is lossless in practice.
 fn parse_list_entry(e: &serde_json::Value) -> Result<ListEntry, IpcError> {
-    let path = e["path"].as_str().ok_or_else(|| IpcError::Malformed(e.to_string()))?.to_string();
+    let path = e["path"].as_str().ok_or_else(|| malformed(e))?.to_string();
     let size = e["size"]
         .as_u64()
         .or_else(|| e["size"].as_i64().map(|v| v.max(0) as u64))
         .unwrap_or(0);
-    let mtime_ms = e["mtime_ms"].as_i64().ok_or_else(|| IpcError::Malformed(e.to_string()))?;
-    let hydrated = e["hydrated"].as_bool().ok_or_else(|| IpcError::Malformed(e.to_string()))?;
-    let folder = e["folder"].as_bool().ok_or_else(|| IpcError::Malformed(e.to_string()))?;
+    let mtime_ms = e["mtime_ms"].as_i64().ok_or_else(|| malformed(e))?;
+    let hydrated = e["hydrated"].as_bool().ok_or_else(|| malformed(e))?;
+    let folder = e["folder"].as_bool().ok_or_else(|| malformed(e))?;
     // Absent or null on older engines: fall back to `mtime_ms` downstream.
     let remote_modified_ms = e["remote_modified_ms"].as_i64();
     let pending_upload = e["pending_upload"].as_bool().unwrap_or(false);
@@ -264,7 +264,7 @@ impl IpcClient {
                 }
             });
         }
-        let snonce = reply["snonce"].as_str().ok_or_else(|| IpcError::Malformed(reply.to_string()))?.to_string();
+        let snonce = reply["snonce"].as_str().ok_or_else(|| malformed(&reply))?.to_string();
         let proof = ipc_auth::client_proof(key, profile, &nonce, &snonce);
         let reply = self.round_trip(&serde_json::json!({"verb": "hello.proof", "proof": proof})).await?;
         if !reply["ok"].as_bool().unwrap_or(false) {
@@ -293,7 +293,7 @@ impl IpcClient {
             return Err(server_error(&reply));
         }
         let cache = reply["cache_path"].as_str()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))?;
+            .ok_or_else(|| malformed(&reply))?;
         Ok(OpenReadReply { cache_path: PathBuf::from(cache) })
     }
 
@@ -309,7 +309,7 @@ impl IpcClient {
             return Err(server_error(&reply));
         }
         let cache = reply["cache_path"].as_str()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))?;
+            .ok_or_else(|| malformed(&reply))?;
         Ok(OpenWriteReply { cache_path: PathBuf::from(cache) })
     }
 
@@ -339,7 +339,7 @@ impl IpcClient {
             return Err(server_error(&reply));
         }
         let cache = reply["cache_path"].as_str()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))?;
+            .ok_or_else(|| malformed(&reply))?;
         Ok(OpenWriteBeginReply { cache_path: PathBuf::from(cache) })
     }
 
@@ -420,7 +420,7 @@ impl IpcClient {
             return Err(IpcError::Unknown { reason });
         }
         reply["mtime_ms"].as_i64()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))
+            .ok_or_else(|| malformed(&reply))
     }
 
     pub async fn list(&mut self, prefix: &str) -> Result<Vec<ListEntry>, IpcError> {
@@ -433,7 +433,7 @@ impl IpcClient {
             return Err(server_error(&reply));
         }
         let entries = reply["entries"].as_array()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))?;
+            .ok_or_else(|| malformed(&reply))?;
         let mut out = Vec::with_capacity(entries.len());
         for e in entries {
             out.push(parse_list_entry(e)?);
@@ -505,7 +505,7 @@ impl IpcClient {
         };
         let trimmed = buf.strip_suffix(b"\n").unwrap_or(&buf);
         serde_json::from_slice(trimmed)
-            .map_err(|e| IpcError::Malformed(format!("{e}: {}", String::from_utf8_lossy(trimmed))))
+            .map_err(|e| IpcError::Malformed(format!("{e}: {}", excerpt(trimmed))))
     }
 
     /// Read the next NDJSON event line from a subscribe stream.  Blocks until
@@ -566,11 +566,11 @@ impl IpcClient {
             return Err(server_error(&reply));
         }
         let cache = reply["cache_path"].as_str()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))?;
+            .ok_or_else(|| malformed(&reply))?;
         // handle_id in the reply may echo what we sent or be a server-allocated
         // value; treat it as opaque per the contract.
         let hid = reply["handle_id"].as_str()
-            .ok_or_else(|| IpcError::Malformed(reply.to_string()))?;
+            .ok_or_else(|| malformed(&reply))?;
         Ok(CreateReply { cache_path: PathBuf::from(cache), handle_id: hid.to_string() })
     }
 
@@ -586,6 +586,24 @@ impl IpcClient {
         }
         Ok(())
     }
+}
+
+/// How much of a malformed reply its error quotes. The error reaches the log,
+/// and a reply can be as long as `MAX_INBOUND_LINE_BYTES`.
+const MALFORMED_EXCERPT_BYTES: usize = 256;
+
+/// The reply as text; a longer one is cut, with its full length behind it.
+fn excerpt(reply: &[u8]) -> String {
+    if reply.len() <= MALFORMED_EXCERPT_BYTES {
+        return String::from_utf8_lossy(reply).into_owned();
+    }
+    let head = String::from_utf8_lossy(&reply[..MALFORMED_EXCERPT_BYTES]);
+    format!("{head}... ({} bytes in all)", reply.len())
+}
+
+/// Valid JSON that lacks a field the contract names.
+fn malformed(reply: &serde_json::Value) -> IpcError {
+    IpcError::Malformed(excerpt(reply.to_string().as_bytes()))
 }
 
 fn server_error(reply: &serde_json::Value) -> IpcError {
