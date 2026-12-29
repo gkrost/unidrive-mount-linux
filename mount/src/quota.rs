@@ -17,6 +17,9 @@ pub const BLOCK_SIZE: u64 = 4096;
 pub const FALLBACK_BLOCKS: u64 = 1 << 32;
 /// Default time between quota refreshes.
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long one refresh may take, connect and handshake included. It holds one
+/// of the daemon's connection slots for that time.
+pub const REFRESH_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quota {

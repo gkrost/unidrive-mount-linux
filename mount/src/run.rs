@@ -193,6 +193,7 @@ async fn run_async(
     let lanes = connect_read_lanes(ipc_path, &auth, read_lane_count()).await;
     let fs = UnidriveFs::new(Arc::new(Mutex::new(ipc)))
         .with_read_lanes(lanes)
+        .with_quota_source(ipc_path.to_path_buf(), Some(auth.clone()))
         .with_cache_root(cache_root.to_path_buf());
 
     // Subscribe to hydration events on a dedicated, self-re-establishing

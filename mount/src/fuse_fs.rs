@@ -1,8 +1,9 @@
 use crate::ipc::{IpcError, ListEntry};
-use crate::reconnect::ReconnectingIpcClient;
+use crate::ipc_auth::IpcAuth;
+use crate::reconnect::{daemon_status_once, ReconnectingIpcClient};
 use crate::path_map::{PathMap, ROOT_INODE};
 use crate::read_lanes::ReadLanes;
-use crate::quota::{statfs_blocks, Quota, QuotaCache, BLOCK_SIZE, DEFAULT_REFRESH_INTERVAL};
+use crate::quota::{statfs_blocks, Quota, QuotaCache, BLOCK_SIZE, DEFAULT_REFRESH_INTERVAL, REFRESH_DEADLINE};
 use crate::subscribe::Invalidation;
 use bytes::Bytes;
 use fuse3::raw::prelude::*;
@@ -162,6 +163,8 @@ pub struct UnidriveFs {
     cache_root: Option<PathBuf>,
     // Account quota behind statfs; refreshed in the background, never awaited.
     quota: QuotaCache,
+    // Where a quota refresh opens its own connection; without it statfs reports the fallback volume.
+    quota_source: Option<(PathBuf, Option<IpcAuth>)>,
     // Remote paths already reported once as unrepresentable on the local FS.
     // `populate_from_list` skips such entries on every list; this set dedups
     // the diagnostic so a name that can't be a Linux path component is logged
@@ -196,6 +199,7 @@ impl UnidriveFs {
             next_handle_id: Arc::new(AtomicU64::new(1)),
             cache_root: None,
             quota: QuotaCache::new(DEFAULT_REFRESH_INTERVAL),
+            quota_source: None,
             quarantine_warned: Arc::new(Mutex::new(HashSet::new())),
             raw_names: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -300,6 +304,12 @@ impl UnidriveFs {
         }
     }
 
+    /// Fetch the account quota behind `statfs` from the daemon at `socket`.
+    pub fn with_quota_source(mut self, socket: PathBuf, auth: Option<IpcAuth>) -> Self {
+        self.quota_source = Some((socket, auth));
+        self
+    }
+
     /// Time between quota refreshes (default 60 s).
     pub fn with_quota_refresh_interval(mut self, interval: Duration) -> Self {
         self.quota = QuotaCache::new(interval);
@@ -307,16 +317,20 @@ impl UnidriveFs {
     }
 
     /// Start a background quota refresh when one is due. Returns at once:
-    /// `statfs` never waits on IPC. A failed or quota-less reply keeps the
-    /// last known value.
+    /// `statfs` never waits on IPC. The refresh has a connection of its own: on
+    /// the shared one, a daemon that does not answer it would hold up every
+    /// file operation. A failed or refused refresh and a quota-less reply keep
+    /// the last known value.
     fn refresh_quota_if_due(&self) {
+        let Some((socket, auth)) = self.quota_source.clone() else {
+            return;
+        };
         if !self.quota.begin_refresh() {
             return;
         }
         let quota = self.quota.clone();
-        let ipc = Arc::clone(&self.ipc);
         tokio::spawn(async move {
-            let fetched = match ipc.lock().await.daemon_status().await {
+            let fetched = match daemon_status_once(&socket, auth.as_ref(), REFRESH_DEADLINE).await {
                 Ok(reply) => Quota::from_status(&reply),
                 Err(e) => {
                     tracing::debug!(error=%e, "statfs: quota refresh failed, keeping the last value");

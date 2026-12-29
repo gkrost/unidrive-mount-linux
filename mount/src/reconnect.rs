@@ -188,6 +188,24 @@ async fn open(socket: &Path, auth: Option<&IpcAuth>, deadline: Duration) -> Resu
     }
 }
 
+/// One `daemon.status` on a connection of its own, which is closed when this
+/// returns. Connect, handshake and request together end after `deadline`.
+/// Nothing is retried: the caller asks again later.
+pub async fn daemon_status_once(
+    socket: &Path,
+    auth: Option<&IpcAuth>,
+    deadline: Duration,
+) -> Result<serde_json::Value, IpcError> {
+    let exchange = async {
+        let mut client = open(socket, auth, deadline).await?;
+        client.daemon_status().await
+    };
+    match tokio::time::timeout(deadline, exchange).await {
+        Ok(r) => r,
+        Err(_) => Err(IpcError::Timeout(format!("no daemon.status within {deadline:?}"))),
+    }
+}
+
 // Three macro_rules! helpers that collapse the per-verb boilerplate into one
 // line each. Verbs that are safe to repeat get `retry_io_loop!` (retry on
 // IpcError::Io, with the growing pauses of `RETRY_PAUSES`);
@@ -326,10 +344,6 @@ impl ReconnectingIpcClient {
 
     pub async fn list(&mut self, prefix: &str) -> Result<Vec<ListEntry>, IpcError> {
         retry_io_loop!(self, list(prefix))
-    }
-
-    pub async fn daemon_status(&mut self) -> Result<serde_json::Value, IpcError> {
-        retry_io_loop!(self, daemon_status())
     }
 
     pub async fn mkdir(&mut self, path: &str) -> Result<(), IpcError> {
