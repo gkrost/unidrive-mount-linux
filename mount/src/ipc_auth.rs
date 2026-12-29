@@ -114,6 +114,21 @@ mod tests {
         (from..from + n).collect()
     }
 
+    // Frozen names: the engine builds the same bytes (`FrozenNames.IPC_AUTH_LABEL`
+    // in its FrozenNames.kt, the scopes in its IpcAuth.kt). They stay through a
+    // product rename; if one of the next two tests fails, change the code back.
+    #[test]
+    fn handshake_message_prefix_is_pinned() {
+        assert_eq!(client_message("p1", "n", "s"), "unidrive-ipc-v2|client|full|2:p1|n|s");
+        assert_eq!(server_message("p1", "n", "s", "c"), "unidrive-ipc-v2|server|full|2:p1|n|s|c");
+    }
+
+    #[test]
+    fn client_name_and_scope_are_pinned() {
+        assert_eq!(CLIENT_NAME, "unidrive-mount-linux");
+        assert_eq!(SCOPE, "full");
+    }
+
     // Invariant: the proofs match the spec's fixed vectors byte for byte
     // (profile `p1`, token 00..1f, nonce 00..0f, snonce 10..1f).
     #[test]
