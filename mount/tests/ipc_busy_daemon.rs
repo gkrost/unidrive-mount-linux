@@ -7,13 +7,18 @@
 //!   is not latched into failing every later call
 //! - at startup, the refusal is retried within the budget and the final error
 //!   says the daemon is busy (and is not an authentication failure)
+//! - the mount opens its main connection after the startup scan, on a second
+//!   connect; a refusal of that one is retried as well
 //!
 //! `ipc_auth_handshake.rs`, `startup_connect.rs` and `subscribe_reconnect.rs`
 //! pin the permanent classification of real refusals; if those tests are
 //! loosened, a wrong token would be retried for ever.
 
+use assert_cmd::cargo::cargo_bin;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use support::fake_jvm::{correct_auth, replies, write_token, FakeJvm};
+use tokio::process::Command;
 use unidrive_mount::ipc::IpcError;
 use unidrive_mount::ipc_auth::IpcAuth;
 use unidrive_mount::reconnect::{connect_auth_at_startup, ReconnectingIpcClient};
@@ -65,4 +70,49 @@ async fn too_many_clients_at_startup_reports_daemon_busy() {
     assert!(text.contains("busy") && text.contains("too_many_clients"), "{text}");
     assert!(matches!(err, IpcError::Io(_)), "{err:?}");
     jvm.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_clients_on_the_main_connection_does_not_end_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("ipc.sock");
+    let token = write_token(dir.path());
+    let cache = tempfile::tempdir().unwrap();
+    let mount = tempfile::tempdir().unwrap();
+    // The first connection (startup scan) gets a slot, the next two are turned away.
+    let jvm =
+        FakeJvm::spawn_v2_busy_for(sock.clone(), replies(&[("hydration.list", LIST_OK)]), correct_auth(&token, "p"), 2..=3).await;
+
+    let mut child = Command::new(cargo_bin("unidrive-mount"))
+        .arg("--mount")
+        .arg(mount.path())
+        .arg("--ipc")
+        .arg(&sock)
+        .arg("--ipc-token-file")
+        .arg(&token)
+        .arg("--profile")
+        .arg("p")
+        .arg("--cache")
+        .arg(cache.path())
+        .env("UNIDRIVE_MOUNT_READ_LANES", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let authenticated = tokio::time::timeout(Duration::from_secs(8), async {
+        while jvm.recorded_requests().await.iter().filter(|r| r.contains(r#""verb":"hello.proof""#)).count() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    if let Some(pid) = child.id() {
+        // SAFETY: kill(2) FFI.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    jvm.shutdown().await;
+    assert!(authenticated.is_ok(), "the mount gave up on its main connection while the daemon was busy");
 }

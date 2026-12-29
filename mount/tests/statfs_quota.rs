@@ -28,7 +28,7 @@ async fn mount(
     interval: Option<Duration>,
 ) -> (fuse3::raw::MountHandle, tempfile::TempDir) {
     let ipc = ReconnectingIpcClient::connect(socket).await.unwrap();
-    let mut fs = UnidriveFs::new(Arc::new(Mutex::new(ipc)));
+    let mut fs = UnidriveFs::new(Arc::new(Mutex::new(ipc))).with_quota_source(socket.to_path_buf(), None);
     if let Some(i) = interval {
         fs = fs.with_quota_refresh_interval(i);
     }

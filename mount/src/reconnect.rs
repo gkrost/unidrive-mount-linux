@@ -10,6 +10,16 @@ pub const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Default total budget for reconnection attempts before surfacing the error.
 pub const DEFAULT_RETRY_BUDGET: Duration = Duration::from_secs(60);
 
+/// The pauses before a safe-to-repeat verb is sent again after its connection
+/// broke. One attempt more than there are pauses, then the error is returned:
+/// a daemon that accepts and closes without a reply must not be asked for ever.
+const RETRY_PAUSES: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(800),
+    Duration::from_secs(2),
+];
+
 /// Retry interval of the first connect at startup.
 pub const STARTUP_CONNECT_INTERVAL: Duration = Duration::from_millis(250);
 /// Total budget of the first connect at startup: the daemon's listener may
@@ -17,8 +27,8 @@ pub const STARTUP_CONNECT_INTERVAL: Duration = Duration::from_millis(250);
 pub const STARTUP_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 
 /// The first connect (with the protocol-2 handshake). Retries only while the
-/// daemon's listener is not there yet (`ENOENT`, `ECONNREFUSED`) until
-/// `budget` has elapsed, then returns the last error unchanged. Any other
+/// daemon's listener is not there yet (`ENOENT`, `ECONNREFUSED`) or the daemon
+/// turns the connection away because it is busy, until `budget` has elapsed, then returns the last error unchanged. Any other
 /// error (a refused handshake, a missing token, a broken reply) is returned
 /// at once.
 pub async fn connect_auth_at_startup(
@@ -87,6 +97,19 @@ impl ReconnectingIpcClient {
         Self::connect_inner(socket, Some(auth), interval, budget).await
     }
 
+    /// Like `connect_auth`, but the first connect waits for the daemon as
+    /// `connect_auth_at_startup` does: a daemon whose connection slots are
+    /// full for a moment does not end the mount's start.
+    pub async fn connect_auth_waiting(
+        socket: &Path,
+        auth: IpcAuth,
+        startup_interval: Duration,
+        startup_budget: Duration,
+    ) -> Result<Self, IpcError> {
+        let inner = connect_auth_at_startup(socket, &auth, startup_interval, startup_budget).await?;
+        Ok(Self::around(inner, socket, Some(auth), DEFAULT_RETRY_INTERVAL, DEFAULT_RETRY_BUDGET))
+    }
+
     async fn connect_inner(
         socket: &Path,
         auth: Option<IpcAuth>,
@@ -94,7 +117,11 @@ impl ReconnectingIpcClient {
         budget: Duration,
     ) -> Result<Self, IpcError> {
         let inner = open(socket, auth.as_ref(), DEFAULT_REQUEST_DEADLINE).await?;
-        Ok(Self {
+        Ok(Self::around(inner, socket, auth, interval, budget))
+    }
+
+    fn around(inner: IpcClient, socket: &Path, auth: Option<IpcAuth>, interval: Duration, budget: Duration) -> Self {
+        Self {
             socket: socket.to_path_buf(),
             auth,
             inner: Some(inner),
@@ -102,7 +129,7 @@ impl ReconnectingIpcClient {
             budget,
             auth_failure: None,
             request_deadline: DEFAULT_REQUEST_DEADLINE,
-        })
+        }
     }
 
     /// Replace the per-request deadline of the current connection and of
@@ -161,23 +188,47 @@ async fn open(socket: &Path, auth: Option<&IpcAuth>, deadline: Duration) -> Resu
     }
 }
 
+/// One `daemon.status` on a connection of its own, which is closed when this
+/// returns. Connect, handshake and request together end after `deadline`.
+/// Nothing is retried: the caller asks again later.
+pub async fn daemon_status_once(
+    socket: &Path,
+    auth: Option<&IpcAuth>,
+    deadline: Duration,
+) -> Result<serde_json::Value, IpcError> {
+    let exchange = async {
+        let mut client = open(socket, auth, deadline).await?;
+        client.daemon_status().await
+    };
+    match tokio::time::timeout(deadline, exchange).await {
+        Ok(r) => r,
+        Err(_) => Err(IpcError::Timeout(format!("no daemon.status within {deadline:?}"))),
+    }
+}
+
 // Three macro_rules! helpers that collapse the per-verb boilerplate into one
-// line each. Idempotent reads get `retry_io_loop!` (retry on IpcError::Io);
+// line each. Verbs that are safe to repeat get `retry_io_loop!` (retry on
+// IpcError::Io, with the growing pauses of `RETRY_PAUSES`);
 // `open_write` gets `retry_once_on_io!` (one more try on a fresh connection);
 // the other mutating verbs get `no_retry_on_io!` (surface the error,
 // invalidate connection). See each call site for the verb name used to
 // generate the trace breadcrumb.
 macro_rules! retry_io_loop {
     ($self:expr, $method:ident($($arg:expr),*)) => {{
+        let mut pauses = RETRY_PAUSES.iter();
         loop {
             $self.ensure_connected().await?;
             let c = $self.inner.as_mut().expect("ensure_connected guarantees Some");
             match c.$method($($arg),*).await {
                 Ok(v) => return Ok(v),
-                Err(IpcError::Io(_)) => {
-                    tracing::warn!(concat!("reconnect: Io error on ", stringify!($method), ", retrying"));
+                Err(IpcError::Io(e)) => {
                     $self.inner = None;
-                    continue;
+                    let Some(pause) = pauses.next() else {
+                        tracing::warn!(error=%e, concat!("reconnect: Io error on ", stringify!($method), " again, giving up"));
+                        return Err(IpcError::Io(e));
+                    };
+                    tracing::warn!(error=%e, ?pause, concat!("reconnect: Io error on ", stringify!($method), ", retrying"));
+                    tokio::time::sleep(*pause).await;
                 }
                 // Not retried (the daemon is not answering), but the
                 // connection is out of step: drop it so the next call
@@ -293,10 +344,6 @@ impl ReconnectingIpcClient {
 
     pub async fn list(&mut self, prefix: &str) -> Result<Vec<ListEntry>, IpcError> {
         retry_io_loop!(self, list(prefix))
-    }
-
-    pub async fn daemon_status(&mut self) -> Result<serde_json::Value, IpcError> {
-        retry_io_loop!(self, daemon_status())
     }
 
     pub async fn mkdir(&mut self, path: &str) -> Result<(), IpcError> {

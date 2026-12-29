@@ -182,12 +182,18 @@ async fn run_async(
     // its raw connection is dropped here so the wrapper opens its own.
     drop(ipc);
 
-    let ipc = ReconnectingIpcClient::connect_auth(ipc_path, auth.clone())
-        .await
-        .map_err(|e| format!("failed to connect IPC at {}: {e}", ipc_path.display()))?;
+    let ipc = ReconnectingIpcClient::connect_auth_waiting(
+        ipc_path,
+        auth.clone(),
+        STARTUP_CONNECT_INTERVAL,
+        STARTUP_CONNECT_BUDGET,
+    )
+    .await
+    .map_err(|e| format!("failed to connect IPC at {}: {e}", ipc_path.display()))?;
     let lanes = connect_read_lanes(ipc_path, &auth, read_lane_count()).await;
     let fs = UnidriveFs::new(Arc::new(Mutex::new(ipc)))
         .with_read_lanes(lanes)
+        .with_quota_source(ipc_path.to_path_buf(), Some(auth.clone()))
         .with_cache_root(cache_root.to_path_buf());
 
     // Subscribe to hydration events on a dedicated, self-re-establishing
