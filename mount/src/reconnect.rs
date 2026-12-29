@@ -17,8 +17,8 @@ pub const STARTUP_CONNECT_INTERVAL: Duration = Duration::from_millis(250);
 pub const STARTUP_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 
 /// The first connect (with the protocol-2 handshake). Retries only while the
-/// daemon's listener is not there yet (`ENOENT`, `ECONNREFUSED`) until
-/// `budget` has elapsed, then returns the last error unchanged. Any other
+/// daemon's listener is not there yet (`ENOENT`, `ECONNREFUSED`) or the daemon
+/// turns the connection away because it is busy, until `budget` has elapsed, then returns the last error unchanged. Any other
 /// error (a refused handshake, a missing token, a broken reply) is returned
 /// at once.
 pub async fn connect_auth_at_startup(
@@ -87,6 +87,19 @@ impl ReconnectingIpcClient {
         Self::connect_inner(socket, Some(auth), interval, budget).await
     }
 
+    /// Like `connect_auth`, but the first connect waits for the daemon as
+    /// `connect_auth_at_startup` does: a daemon whose connection slots are
+    /// full for a moment does not end the mount's start.
+    pub async fn connect_auth_waiting(
+        socket: &Path,
+        auth: IpcAuth,
+        startup_interval: Duration,
+        startup_budget: Duration,
+    ) -> Result<Self, IpcError> {
+        let inner = connect_auth_at_startup(socket, &auth, startup_interval, startup_budget).await?;
+        Ok(Self::around(inner, socket, Some(auth), DEFAULT_RETRY_INTERVAL, DEFAULT_RETRY_BUDGET))
+    }
+
     async fn connect_inner(
         socket: &Path,
         auth: Option<IpcAuth>,
@@ -94,7 +107,11 @@ impl ReconnectingIpcClient {
         budget: Duration,
     ) -> Result<Self, IpcError> {
         let inner = open(socket, auth.as_ref(), DEFAULT_REQUEST_DEADLINE).await?;
-        Ok(Self {
+        Ok(Self::around(inner, socket, auth, interval, budget))
+    }
+
+    fn around(inner: IpcClient, socket: &Path, auth: Option<IpcAuth>, interval: Duration, budget: Duration) -> Self {
+        Self {
             socket: socket.to_path_buf(),
             auth,
             inner: Some(inner),
@@ -102,7 +119,7 @@ impl ReconnectingIpcClient {
             budget,
             auth_failure: None,
             request_deadline: DEFAULT_REQUEST_DEADLINE,
-        })
+        }
     }
 
     /// Replace the per-request deadline of the current connection and of

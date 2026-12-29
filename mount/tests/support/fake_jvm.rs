@@ -3,6 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,6 +44,9 @@ impl Rendezvous {
         }
     }
 }
+
+#[allow(clippy::reversed_empty_ranges)]
+const NEVER_BUSY: RangeInclusive<usize> = 1..=0;
 
 /// Test-only fake JVM IPC server. Binds a UDS at a unique temp path,
 /// accepts one connection at a time, reads NDJSON request lines, looks
@@ -175,7 +179,7 @@ impl FakeJvm {
         let tempdir = tempfile::tempdir().expect("create tempdir");
         let socket_path = tempdir.path().join("fake-jvm.sock");
         let token = write_token(tempdir.path());
-        Self::spawn_inner(socket_path, Some(tempdir), replies, Some(correct_auth(&token, profile)), None, 0).await
+        Self::spawn_inner(socket_path, Some(tempdir), replies, Some(correct_auth(&token, profile)), None, NEVER_BUSY).await
     }
 
     /// The token file of a [`FakeJvm::spawn_v2`] fake.
@@ -188,14 +192,14 @@ impl FakeJvm {
     pub async fn spawn(replies: HashMap<String, String>) -> Self {
         let tempdir = tempfile::tempdir().expect("create tempdir");
         let socket_path = tempdir.path().join("fake-jvm.sock");
-        Self::spawn_inner(socket_path, Some(tempdir), replies, None, None, 0).await
+        Self::spawn_inner(socket_path, Some(tempdir), replies, None, None, NEVER_BUSY).await
     }
 
     /// Like `spawn`, with every reply of `rendezvous.verb` held until `rendezvous.n` of them are pending together.
     pub async fn spawn_rendezvous(replies: HashMap<String, String>, rendezvous: Rendezvous) -> Self {
         let tempdir = tempfile::tempdir().expect("create tempdir");
         let socket_path = tempdir.path().join("fake-jvm.sock");
-        Self::spawn_inner(socket_path, Some(tempdir), replies, None, Some(Arc::new(rendezvous)), 0).await
+        Self::spawn_inner(socket_path, Some(tempdir), replies, None, Some(Arc::new(rendezvous)), NEVER_BUSY).await
     }
 
     /// A protocol-2 fake at a caller-supplied path: every verb but `hello`,
@@ -207,7 +211,7 @@ impl FakeJvm {
         auth: FakeAuth,
     ) -> Self {
         let _ = std::fs::remove_file(&socket_path);
-        Self::spawn_inner(socket_path, None, replies, Some(auth), None, 0).await
+        Self::spawn_inner(socket_path, None, replies, Some(auth), None, NEVER_BUSY).await
     }
 
     /// Like `spawn_v2_at`, but the first `busy_first` connections are turned away like a daemon
@@ -218,8 +222,18 @@ impl FakeJvm {
         auth: FakeAuth,
         busy_first: usize,
     ) -> Self {
+        Self::spawn_v2_busy_for(socket_path, replies, auth, 1..=busy_first).await
+    }
+
+    /// Like `spawn_v2_busy_at`, but the connections turned away are the ones numbered `busy` (the first is 1).
+    pub async fn spawn_v2_busy_for(
+        socket_path: PathBuf,
+        replies: HashMap<String, String>,
+        auth: FakeAuth,
+        busy: RangeInclusive<usize>,
+    ) -> Self {
         let _ = std::fs::remove_file(&socket_path);
-        Self::spawn_inner(socket_path, None, replies, Some(auth), None, busy_first).await
+        Self::spawn_inner(socket_path, None, replies, Some(auth), None, busy).await
     }
 
     /// Bind a UDS at a caller-supplied path. The caller owns the directory
@@ -229,7 +243,7 @@ impl FakeJvm {
     pub async fn spawn_at(socket_path: PathBuf, replies: HashMap<String, String>) -> Self {
         // Best-effort cleanup of stale socket file from a previous spawn.
         let _ = std::fs::remove_file(&socket_path);
-        Self::spawn_inner(socket_path, None, replies, None, None, 0).await
+        Self::spawn_inner(socket_path, None, replies, None, None, NEVER_BUSY).await
     }
 
     async fn spawn_inner(
@@ -238,7 +252,7 @@ impl FakeJvm {
         replies: HashMap<String, String>,
         auth: Option<FakeAuth>,
         rendezvous: Option<Arc<Rendezvous>>,
-        busy_first: usize,
+        busy: RangeInclusive<usize>,
     ) -> Self {
         let auth = Arc::new(auth);
         let closed = Arc::new(AtomicUsize::new(0));
@@ -265,9 +279,10 @@ impl FakeJvm {
                 let auth = Arc::clone(&auth);
                 let closed = Arc::clone(&closed_clone);
                 let rendezvous = rendezvous.clone();
+                let turned_away = busy.contains(&conn_no);
                 let h = tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
-                    if conn_no <= busy_first {
+                    if turned_away {
                         let mut reader = BufReader::new(r);
                         let mut line = String::new();
                         let _ = reader.read_line(&mut line).await;

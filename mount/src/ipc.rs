@@ -257,7 +257,7 @@ impl IpcClient {
                 other => {
                     return Err(IpcError::Io(std::io::Error::new(
                         std::io::ErrorKind::ConnectionRefused,
-                        format!("the daemon is busy and turned the connection away ({other}); will retry"),
+                        format!("the daemon is busy and turned the connection away ({other})"),
                     )))
                 }
             });
