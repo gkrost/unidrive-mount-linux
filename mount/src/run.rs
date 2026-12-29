@@ -203,14 +203,7 @@ async fn run_async(
         });
     }
 
-    let mut mount_options = MountOptions::default();
-    mount_options.fs_name("unidrive").nonempty(false);
-    // Semantic mount flags for a cloud-backed filesystem.  These are visible
-    // in /proc/mounts and signal the network/remote nature to desktop file
-    // managers (KDE inspects mount flags for isSlow() heuristics).
-    mount_options.custom_options("noexec,nosuid,nodev");
-
-    let mut mount_handle = Session::new(mount_options)
+    let mut mount_handle = Session::new(mount_options())
         .mount_with_unprivileged(fs, mount_path)
         .await
         .map_err(|e| format!("failed to mount FUSE at {}: {e}", mount_path.display()))?;
@@ -247,6 +240,16 @@ async fn run_async(
     }
 }
 
+fn mount_options() -> MountOptions {
+    let mut mount_options = MountOptions::default();
+    mount_options.fs_name("unidrive").nonempty(false);
+    // Semantic mount flags for a cloud-backed filesystem.  These are visible
+    // in /proc/mounts and signal the network/remote nature to desktop file
+    // managers (KDE inspects mount flags for isSlow() heuristics).
+    mount_options.custom_options("noexec,nosuid,nodev");
+    mount_options
+}
+
 enum StopReason {
     SessionEnded(std::io::Result<()>),
     Signal,
@@ -260,6 +263,15 @@ fn effective_uid_is_root() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Frozen name: the engine finds a stale mount by this fsname in
+    // /proc/self/mounts (`FrozenNames.FUSE_FSNAME` in its FrozenNames.kt). It
+    // stays through a product rename; if this test fails, change the code back.
+    #[test]
+    fn fuse_fsname_is_pinned() {
+        let options = format!("{:?}", mount_options());
+        assert!(options.contains(r#"fs_name: Some("unidrive")"#), "{options}");
+    }
 
     #[test]
     fn usage_error_exits_with_64() {
